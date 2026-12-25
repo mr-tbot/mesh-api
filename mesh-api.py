@@ -9455,6 +9455,42 @@ def thread_excepthook(args):
 
 threading.excepthook = thread_excepthook
 
+def _close_interface(iface):
+    """Close a Meshtastic interface on purpose (reconnect, restart, firmware flash).
+
+    The Meshtastic library announces every interface whose reader ended as
+    "meshtastic.connection.lost", also one that we closed ourselves. The mark tells
+    on_connection_lost() to leave that announcement alone.
+    """
+    if iface is None:
+        return
+    try:
+        iface._mesh_api_closing = True
+        iface.close()
+    except Exception:
+        pass
+
+def on_connection_lost(interface):
+    """The Meshtastic library reports that the link to the radio is gone.
+
+    A USB radio that is unplugged or resets (and a dropped TCP or BLE link) ends the
+    library's reader thread without an exception, so neither thread_excepthook nor
+    on_receive ever saw it: connection_status stayed "Connected" and the port was never
+    opened again when the radio came back. Mark the link as down and let the main loop
+    reconnect, with its usual backoff, until the radio answers again.
+    """
+    global connection_status, last_error_message
+    if interface is not globals().get("interface"):
+        return  # an interface that was already replaced, or a connect attempt that was given up
+    if getattr(interface, "_mesh_api_closing", False):
+        return  # closed by us
+    if connection_status == "Disconnected":
+        return  # already known, a reconnect is on its way
+    print("⚠️ Meshtastic connection lost (radio unplugged, reset or link dropped). Reconnecting...")
+    add_script_log("Meshtastic connection lost; reconnecting.")
+    connection_status, last_error_message = "Disconnected", "Meshtastic connection lost"
+    reset_event.set()
+
 def _mark_meshcore_started():
     _meshcore_started.set()
 
@@ -9688,11 +9724,7 @@ def main():
                 return info
 
             def _fw_stop_interface():
-                try:
-                    if interface:
-                        interface.close()
-                except Exception:
-                    pass
+                _close_interface(interface)
 
             def _fw_start_interface():
                 reset_event.set()  # main loop reconnects
@@ -9755,6 +9787,8 @@ def main():
                 connection_status = "Disconnected"
             time.sleep(2)
 
+    # The library's own notice of a dead link (unplugged or reset USB radio, dropped TCP/BLE).
+    pub.subscribe(on_connection_lost, "meshtastic.connection.lost")
     mt_backoff = 5  # exponential-backoff base for Meshtastic reconnects
     while True:
         try:
@@ -9768,11 +9802,7 @@ def main():
                 pub.unsubscribe(on_packet_any, "meshtastic.receive")
             except Exception:
                 pass
-            try:
-                if interface:
-                    interface.close()
-            except Exception:
-                pass
+            _close_interface(interface)
             interface = connect_interface_with_timeout(MESHTASTIC_CONNECT_TIMEOUT)
             # Update app_context so extensions always see the current interface
             if app_context is not None:
@@ -9805,10 +9835,7 @@ def main():
             print("⚠️ Reset event triggered; reconnecting...")
             add_script_log("Reset event triggered; reconnecting.")
             reset_event.clear()
-            try:
-                interface.close()
-            except Exception:
-                pass
+            _close_interface(interface)
             time.sleep(mt_backoff)
             mt_backoff = min(60, mt_backoff * 2)
             continue
@@ -9833,10 +9860,7 @@ def main():
                 # cleanly rather than falling through and spinning the loop.
                 print(f"⚠️ OSError: {e}. Reconnecting in {mt_backoff}s...")
                 add_script_log(f"OSError: {e} (error code: {error_code})")
-            try:
-                interface.close()
-            except Exception:
-                pass
+            _close_interface(interface)
             time.sleep(mt_backoff)
             mt_backoff = min(60, mt_backoff * 2)
             reset_event.clear()
@@ -9845,10 +9869,7 @@ def main():
             logging.error(f"⚠️ Connection/runtime error: {e}")
             add_script_log(f"Error: {e}")
             print(f"Will attempt reconnect in {mt_backoff} seconds...")
-            try:
-                interface.close()
-            except Exception:
-                pass
+            _close_interface(interface)
             time.sleep(mt_backoff)
             mt_backoff = min(60, mt_backoff * 2)
             reset_event.clear()
