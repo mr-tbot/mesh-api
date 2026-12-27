@@ -3947,7 +3947,8 @@ def dashboard():
       themeColor: "#ffa500",
       hueRotateEnabled: false,
       hueRotateSpeed: 10,
-      mapStyle: "carto-light",
+      mapStyle: "osm",
+      cartoApiKey: "",
       soundEnabled: true,
       soundVolume: 0.7,
       soundType: "two-tone",
@@ -4319,17 +4320,18 @@ def dashboard():
       document.getElementById('uiColorPicker').value = uiSettings.themeColor;
       document.getElementById('hueRotateEnabled').checked = uiSettings.hueRotateEnabled;
       document.getElementById('hueRotateSpeed').value = uiSettings.hueRotateSpeed;
-      document.getElementById('mapStyleSelect').value = uiSettings.mapStyle || 'carto-light';
+      document.getElementById('mapStyleSelect').value = uiSettings.mapStyle || 'osm';
+      document.getElementById('cartoApiKeyInput').value = uiSettings.cartoApiKey || '';
       // Populate map style select
       (function() {
         const msel = document.getElementById('mapStyleSelect');
         msel.innerHTML = '';
         Object.keys(mapTileProviders).forEach(k => {
           const o = document.createElement('option');
-          o.value = k; o.textContent = mapTileProviders[k].name;
+          o.value = k; o.textContent = mapTileProviders[k].name + (mapTileProviders[k].cartoKey ? ' - API key required' : '');
           msel.appendChild(o);
         });
-        msel.value = uiSettings.mapStyle || 'carto-light';
+        msel.value = uiSettings.mapStyle || 'osm';
       })();
       // Populate offline map bounds from saved data
       (function() {
@@ -4387,6 +4389,7 @@ def dashboard():
         uiSettings.hueRotateSpeed = parseFloat(document.getElementById('hueRotateSpeed').value);
         // Map style
         uiSettings.mapStyle = document.getElementById('mapStyleSelect').value;
+        uiSettings.cartoApiKey = document.getElementById('cartoApiKeyInput').value.trim();
         // Sound settings
         uiSettings.soundEnabled = document.getElementById('soundEnabled').checked;
         uiSettings.soundVolume = parseFloat(document.getElementById('soundVolume').value);
@@ -4776,11 +4779,11 @@ def dashboard():
     }
     const mapTileProviders = {
       'osm': { name: 'OpenStreetMap', url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', attr: '&copy; OpenStreetMap contributors', maxZoom: 19 },
-      'carto-light': { name: 'Carto Positron (Light)', url: 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', attr: '&copy; CARTO &copy; OpenStreetMap', maxZoom: 20 },
-      'carto-dark': { name: 'Carto Dark Matter', url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', attr: '&copy; CARTO &copy; OpenStreetMap', maxZoom: 20 },
-      'carto-voyager': { name: 'Carto Voyager', url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', attr: '&copy; CARTO &copy; OpenStreetMap', maxZoom: 20 },
-      'carto-light-nolabels': { name: 'Carto Light (No Labels)', url: 'https://{s}.basemaps.cartocdn.com/light_nolabels/{z}/{x}/{y}{r}.png', attr: '&copy; CARTO &copy; OpenStreetMap', maxZoom: 20 },
-      'carto-dark-nolabels': { name: 'Carto Dark (No Labels)', url: 'https://{s}.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}{r}.png', attr: '&copy; CARTO &copy; OpenStreetMap', maxZoom: 20 },
+      'carto-light': { name: 'Carto Positron (Light)', url: 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', attr: '&copy; CARTO &copy; OpenStreetMap', maxZoom: 20, cartoKey: true },
+      'carto-dark': { name: 'Carto Dark Matter', url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', attr: '&copy; CARTO &copy; OpenStreetMap', maxZoom: 20, cartoKey: true },
+      'carto-voyager': { name: 'Carto Voyager', url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', attr: '&copy; CARTO &copy; OpenStreetMap', maxZoom: 20, cartoKey: true },
+      'carto-light-nolabels': { name: 'Carto Light (No Labels)', url: 'https://{s}.basemaps.cartocdn.com/light_nolabels/{z}/{x}/{y}{r}.png', attr: '&copy; CARTO &copy; OpenStreetMap', maxZoom: 20, cartoKey: true },
+      'carto-dark-nolabels': { name: 'Carto Dark (No Labels)', url: 'https://{s}.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}{r}.png', attr: '&copy; CARTO &copy; OpenStreetMap', maxZoom: 20, cartoKey: true },
       'osm-topo': { name: 'OpenTopoMap', url: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', attr: '&copy; OpenTopoMap &copy; OpenStreetMap', maxZoom: 17 },
       'esri-world': { name: 'Esri World Street Map', url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', attr: '&copy; Esri', maxZoom: 19, noSub: true },
       'esri-satellite': { name: 'Esri World Imagery', url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', attr: '&copy; Esri', maxZoom: 18, noSub: true },
@@ -4803,8 +4806,15 @@ def dashboard():
       'offline-image': { name: '📴 Offline Image', offline: true }
     };
     function getMapTileConfig() {
-      const style = uiSettings.mapStyle || 'carto-light';
-      return mapTileProviders[style] || mapTileProviders['carto-light'];
+      const style = uiSettings.mapStyle || 'osm';
+      const cfg = mapTileProviders[style] || mapTileProviders['osm'];
+      if (!cfg.cartoKey) return cfg;
+      // CARTO answers keyless raster requests with an "API KEY REQUIRED" image and HTTP 200,
+      // so Leaflet never sees a tile error. Without a key, show OpenStreetMap instead.
+      const key = (uiSettings.cartoApiKey || '').trim();
+      if (key) return Object.assign({}, cfg, { url: cfg.url + '?key=' + encodeURIComponent(key) });
+      const osm = mapTileProviders['osm'];
+      return Object.assign({}, osm, { attr: osm.attr + ' | CARTO map styles need an API key (UI Settings)' });
     }
     let currentTileLayer = null;
     let currentOfflineOverlay = null;
@@ -4824,7 +4834,7 @@ def dashboard():
         } else {
           alert('No offline map image configured. Upload one in Settings > Offline Map Image.');
           // Fallback to default
-          uiSettings.mapStyle = 'carto-light';
+          uiSettings.mapStyle = 'osm';
           applyMapTileLayer();
           return;
         }
@@ -4868,7 +4878,7 @@ def dashboard():
       document.getElementById('offlineMapWest').value = '';
       document.getElementById('offlineMapEast').value = '';
       if (uiSettings.mapStyle === 'offline-image') {
-        uiSettings.mapStyle = 'carto-light';
+        uiSettings.mapStyle = 'osm';
         if (nodeMapInstance) applyMapTileLayer();
       }
       alert('Offline map image cleared.');
@@ -9019,6 +9029,9 @@ def dashboard():
           <label for="mapStyleSelect">Map Style</label>
           <select id="mapStyleSelect" style="background:#222;color:#fff;border:1px solid #555;border-radius:4px;padding:4px;">
           </select>
+
+          <label for="cartoApiKeyInput">CARTO API Key<br><a href="https://carto.com/basemaps/apikey/" target="_blank" rel="noopener" style="font-size:0.8em;color:var(--theme-color);">Get a key</a></label>
+          <input type="text" id="cartoApiKeyInput" autocomplete="off" spellcheck="false" placeholder="Only for Carto map styles" title="Needed only for the Carto map styles. Saved in this browser." style="background:#222;color:#fff;border:1px solid #555;border-radius:4px;padding:4px;min-width:0;">
 
           <label for="bgMeshEnabled">Mesh Background</label>
           <input type="checkbox" id="bgMeshEnabled" checked>
