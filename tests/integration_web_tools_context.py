@@ -21,6 +21,7 @@ nothing here reaches the public internet.
 import io
 import json
 import os
+import queue as queue_mod
 import shutil
 import sys
 import tempfile
@@ -136,6 +137,7 @@ def main():
 
     try:
         app = __import__("mesh-api")
+
         app.time = NoSleepTime()
 
         def fake_dispatch(network, text, is_direct, dest, channel_idx, reply_target=None):
@@ -253,7 +255,125 @@ def main():
         check("the next request works after a failed worker start",
               wait_for(lambda: len(sent) >= 1))
 
-        total = 13
+        # ---- 8. a withdrawn job must not disturb anybody else's ----
+        # The failure being produced is real: Thread.start() raising for the worker
+        # (a thread limit on a small box). The old rollback pulled the head of the
+        # FIFO queue off with get_nowait(), which threw away a job that had already
+        # been accepted, left that job's endpoint busy for the rest of the run, and
+        # left the refused job queued anyway.
+        real_jobs8 = app._web_jobs
+        real_worker8 = app._web_worker
+        real_started8 = app._web_worker_started
+        jobs8 = queue_mod.Queue(maxsize=app._web_queue_maxsize())
+        app._web_jobs = jobs8
+        app._web_worker = None
+        app._web_worker_started = False
+        ran = []
+        fail_once = {"left": 1}
+
+        def flaky_start(self, *a, **kw):
+            if self.name == "web-tools-worker" and fail_once["left"]:
+                fail_once["left"] -= 1
+                raise RuntimeError("thread limit reached")
+            return real_start(self, *a, **kw)
+
+        threading.Thread.start = flaky_start
+        with redirect_stdout(io.StringIO()):
+            refused8 = app._submit_web_job(lambda: ran.append("withdrawn"), "http://127.0.0.1:1",
+                                           "meshtastic", "!00000011", lambda _t: None)
+        held = jobs8.qsize()
+        busy_after = set(app._web_endpoint_busy)
+        time.sleep(0.3)
+        check("a withdrawn job does not throw away an accepted one",
+              isinstance(refused8, str) and "unavailable" in refused8.lower()
+              and held == 1 and ran == [],
+              f"refused={refused8!r} held={held} ran={ran}")
+        check("a withdrawn job does not leave its endpoint busy forever",
+              "http://127.0.0.1:1" not in busy_after, str(sorted(busy_after)))
+        threading.Thread.start = real_start
+        with redirect_stdout(io.StringIO()):
+            app._submit_web_job(lambda: ran.append("accepted"), "http://127.0.0.1:2",
+                                "meshtastic", "!00000012", lambda _t: None)
+        drained = wait_for(lambda: ran == ["accepted"] and jobs8.qsize() == 0
+                            and jobs8.unfinished_tasks == 0)
+        check("the next worker runs the surviving job and keeps queue accounting honest",
+              drained and jobs8.unfinished_tasks == 0 and app._web_worker_started is True,
+              f"ran={ran} qsize={jobs8.qsize()} unfinished={jobs8.unfinished_tasks}")
+        app._web_jobs = real_jobs8
+        app._web_worker = real_worker8
+        app._web_worker_started = real_started8
+        if app._web_worker is None or not app._web_worker.is_alive():
+            app._web_worker = None
+            app._web_worker_started = False
+            app._ensure_web_worker()
+
+        # ---- 9. the built-in AI command is answered off the receive thread ----
+        # Slash commands route before every gate, so answering one inline stalls
+        # inbound traffic including a following /emergency.
+        ai_cmd = sorted(app.AI_COMMANDS)[0]
+        threads_seen = []
+        real_deliver = app._deliver_ai_reply
+
+        def spy_deliver(ctx, text):
+            threads_seen.append(threading.current_thread().name)
+            return real_deliver(ctx, text)
+
+        app._deliver_ai_reply = spy_deliver
+        bodies.clear()
+        sent.clear()
+        cmd_answer = app.parse_incoming_text(ai_cmd + " how high is denver", "!00000013",
+                                             True, 0, network="meshtastic")
+        ok_cmd = wait_for(lambda: len(sent) >= 1)
+        check("built-in AI slash command hands off to the worker",
+              cmd_answer is app.WEB_TOOLS_ASYNC, repr(cmd_answer))
+        check("the searched slash-command answer arrives off the receive thread",
+              ok_cmd and threads_seen and all(n == "web-tools-worker" for n in threads_seen),
+              str(threads_seen))
+        check("the searched slash-command answer is delivered back in the DM",
+              ok_cmd and sent[0][0] == "meshtastic" and sent[0][1] is True
+              and sent[0][3] == "!00000013", str(sent[0]))
+        app._deliver_ai_reply = real_deliver
+        # A caller with no message (MCP, dashboard) keeps the plain inline request.
+        bodies.clear()
+        sent.clear()
+        inline = app.handle_command(ai_cmd, ai_cmd + " how high is denver", "MCP", ctx=None)
+        check("an AI command with no message context stays a plain inline answer",
+              inline == "about 5,280 feet" and not sent and all("tools" not in b for b in bodies),
+              f"answer={inline!r} sent={sent}")
+
+        # ---- 10. web_tools.enabled written as "false" is off everywhere ----
+        # The master switch decides whether the feature exists, so a quoted false
+        # must not leave slash commands or channel agents searching.
+        log = io.StringIO()
+        with redirect_stdout(log):
+            app.WEB_TOOLS_CONFIG["enabled"] = "false"
+            app._setup_web_tools()
+        check("enabled written as \"false\" disables the feature and warns at setup",
+              app.web_tools is None and app.WEB_TOOLS_STATUS == "disabled"
+              and "must be true or false" in log.getvalue(),
+              f"status={app.WEB_TOOLS_STATUS} log={log.getvalue().strip()[:120]!r}")
+        bodies.clear()
+        sent.clear()
+        app.parse_incoming_text(ai_cmd + " how high is denver", "!00000014", True, 0,
+                                network="meshtastic")
+        time.sleep(0.4)
+        check("a quoted-false enabled leaves the AI command tool-free",
+              bool(bodies) and all("tools" not in b for b in bodies), f"{len(bodies)} request(s)")
+        bodies.clear()
+        sent.clear()
+        app.parse_incoming_text("how high is denver", "!00000015", False, 1, network="meshtastic")
+        time.sleep(0.4)
+        check("a quoted-false enabled leaves a channel agent tool-free",
+              bool(bodies) and all("tools" not in b for b in bodies), f"{len(bodies)} request(s)")
+        app.WEB_TOOLS_CONFIG["enabled"] = True
+        log = io.StringIO()
+        with redirect_stdout(log):
+            app._setup_web_tools()
+        check("the feature is back on for the rest of the run",
+              app.web_tools is not None and app.WEB_TOOLS_STATUS == "ready",
+              app.WEB_TOOLS_STATUS)
+
+        total = 17
         print(f"\n{total - len(failures)}/{total} checks passed")
         return 1 if failures else 0
     finally:

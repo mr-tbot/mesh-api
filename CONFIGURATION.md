@@ -267,9 +267,15 @@ the work that follows.
   engine, and the question and search text go to whichever model provider you use.
 - Every search is a request to an outside service. The rate limits above are the only
   cost ceiling; there is no per-day spend cap.
-- Web-enabled requests are answered on a worker thread so the radio receive path
-  stays responsive, which means the answer can arrive seconds after the question, and
-  out of order with a later message from the same person.
+- Web-enabled requests from the radio are answered on a single bounded worker thread,
+  including the built-in AI command, so the radio receive path stays responsive: a
+  search costs two model calls plus a lookup, and answering that inline would stall
+  every inbound message behind it, a following `/emergency` included. It means the
+  answer can arrive seconds after the question, and out of order with a later message
+  from the same person. Only one search runs per model endpoint at a time and the
+  backlog is capped by `max_queue`; when the backlog is full you get an apology
+  instead of a silent drop. Calls with no message context stay inline one-shot
+  requests on the caller's own thread.
 - The answer is addressed to the message that asked for it. If the Meshtastic radio
   reconnects while a search is running, the queued answer is dropped with a log line
   instead of being pushed through the replacement connection, and the question stands

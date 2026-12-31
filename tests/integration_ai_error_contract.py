@@ -85,8 +85,12 @@ CASES = [
      (200, "application/json", {"choices": []}), None, "request failed"),
     ("choices entry with no message",
      ok_json({}), "[No response]", None),
+    # The wording of this line is pinned deliberately. The base sender reached it
+    # through r.json(), so a decoded-JSON message is what an operator has always
+    # seen; a refactor must not quietly turn it into a message about a later None.
     ("200 with a non-JSON body",
-     (200, "text/plain", "not json at all"), None, "request failed"),
+     (200, "text/plain", "not json at all"), None,
+     "request failed: Expecting value:"),
     ("200 with a JSON array body",
      (200, "application/json", ["surprise"]), None, "request failed"),
     # The error line must carry the body as raw text, not a re-parsed structure:
