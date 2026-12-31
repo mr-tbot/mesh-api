@@ -63,12 +63,24 @@ CHARS_PER_TOKEN = 4.0
 _MESH_NODE_ID_RE = re.compile(r"^![0-9a-fA-F]{8}$")
 _MC_KEY_ID_RE = re.compile(r"^!mc-[0-9a-fA-F]{8}$")
 
-# Rough cost of one generation-guard entry: the two dict slots, the int counter,
-# a monotonic timestamp and the key string, plus a per-key allowance. Measured on
-# 20,000 real entries at roughly 97 bytes each for the 10-character ids the radio
-# produces, so the 64 plus 2-per-character figure below is a few percent under; it
-# is an order of magnitude for a budget, not a profiler report, and the ceiling is
-# a multiple of the budget, which absorbs the difference.
+# What one generation-guard entry is counted as, by both the byte budget and the
+# absolute ceiling: 64 bytes of slack plus 2 bytes per character of the key. This
+# is an accounting unit, not a reading of the interpreter's structures. Filling
+# 5,000 guards through the production paths (principal_key, invalidate_sender, the
+# real monotonic clock) and sizing the structures they occupy measured 121.5 bytes
+# per Meshtastic guard and 124.5 per MeshCore guard, against 94.0 and 100.0
+# accounted, on CPython 3.13.18 and 3.14.9 alike: the table really occupies about
+# 1.3x what the budget says. The generation counters add nothing on their own,
+# because a small generation value is one shared cached int object; distinct
+# timestamps do cost, 24 bytes each.
+#
+# The direction of that error matters for how the cap is read. An entry counted
+# cheaply is kept longer, so the budget errs towards holding privacy guards, not
+# towards protecting memory. ``gen_guard_bytes`` times
+# ``_GEN_GUARD_CEILING_FACTOR`` is a ceiling on this estimate, not on resident
+# bytes: the default budget puts the ceiling at 32 KB of accounted bytes, which is
+# nearer 45 KB resident. Raising the budget raises the estimate and the ceiling
+# together, and the estimate is what the sweeps compare against.
 _GEN_ENTRY_BASE_BYTES = 64
 
 # Stand-in age for a guard entry with no recorded timestamp: newer than anything
@@ -260,12 +272,21 @@ class ConversationMemory:
         self.cfg["gen_guard_seconds"] = _as_int(self.cfg, "gen_guard_seconds", 5, 3600)
         self.cfg["gen_protect_seconds"] = _as_int(self.cfg, "gen_protect_seconds", 1, 3600)
         self.cfg["gen_guard_bytes"] = _as_int(self.cfg, "gen_guard_bytes", 256, 16 * 1024 * 1024)
+        self.log = log or (lambda msg: print(msg))
         if self.cfg["gen_protect_seconds"] >= self.cfg["gen_guard_seconds"]:
             # A protection window that outlives the expiry window is not a
             # protection window; it is the expiry window under another name, and
-            # the cap would then never be able to evict anything.
+            # the cap would then never be able to evict anything. Say so: an
+            # operator who raised gen_protect_seconds to cover a slow provider and
+            # gets it clamped back down has to learn that from the log, or the
+            # startup warning about provider timeouts sends them to a setting that
+            # cannot do the job on its own.
+            clamped = self.cfg["gen_protect_seconds"]
             self.cfg["gen_protect_seconds"] = max(1, self.cfg["gen_guard_seconds"] - 1)
-        self.log = log or (lambda msg: print(msg))
+            self.log(f"conversation memory: gen_protect_seconds={clamped} is not below "
+                     f"gen_guard_seconds={self.cfg['gen_guard_seconds']}, so protection is "
+                     f"{self.cfg['gen_protect_seconds']}s; raise gen_guard_seconds to widen "
+                     f"the window as well.")
         self._clock = clock
         self._lock = threading.RLock()
         # key -> {"turns": [...], "last_seen": iso, "bytes": int}
@@ -281,6 +302,13 @@ class ConversationMemory:
         # delete carries the old generation and its late write is discarded, so
         # "/forget" cannot be silently undone by an in-flight provider response.
         self._gen = {}
+        # key -> [requests open, monotonic stamp of the newest one]. A provider
+        # call that is still running is the one case where a guard cannot simply
+        # be dropped to free memory: the answer it is refusing has not arrived
+        # yet. Counting real open requests rather than protecting by age also
+        # bounds this table by concurrency, so a stream of /forget from spoofed
+        # ids cannot inflate it, because a /forget does not open a request.
+        self._inflight = {}
         # Monotonic counter used for exact least-recently-used ordering; ISO
         # timestamps are only second-resolution and cannot order same-second use.
         self._seq = 0
@@ -507,8 +535,16 @@ class ConversationMemory:
             if expect_gen is not None and self._gen.get(key, 0) != expect_gen:
                 self._warn("stale-write")
                 return False
+            if self._expired(key):
+                # Past retention. messages_for() already refuses to replay this
+                # conversation, so appending to it here would resurrect the
+                # expired exchange on the request after this one. Drop it and let
+                # the new exchange start the conversation again.
+                self._store.pop(key, None)
+                self._usage.pop(key, None)
             entry = self._store.get(key) or {
                 "turns": [], "last_seen": _iso(), "bytes": 0, "seq": 0}
+            prior = (list(entry["turns"]), entry.get("bytes", 0))
             now = _iso()
             self._seq += 1
             entry["seq"] = self._seq
@@ -519,12 +555,17 @@ class ConversationMemory:
             entry["bytes"] = entry.get("bytes", 0) + added
             self._enforce_caps_locked(entry)
             if not entry["turns"]:
-                # The newest exchange alone does not fit the conversation byte
-                # cap: keep the conversation empty rather than storing half a
-                # pair, and do not count a turn nothing can ever replay.
-                self._store[key] = entry
-                self._dirty = True
-                self.flush()
+                # The newest exchange on its own is larger than the whole
+                # conversation budget. Storing none of it is right, but two side
+                # effects are not: the trim must not destroy the turns that were
+                # already there, and an entry with no turns must not be inserted,
+                # because it would hold a max_conversations slot that nothing can
+                # ever replay.
+                self._warn("oversized-exchange")
+                entry["turns"], entry["bytes"] = prior
+                if prior[0]:
+                    self._store[key] = entry
+                    self._dirty = True
                 return False
             self._store[key] = entry
             if usage:
@@ -672,9 +713,14 @@ class ConversationMemory:
                 cost -= estimate_tokens(dropped["content"])
         return replay
 
+    @staticmethod
+    def _guard_cost(key):
+        """What one guard entry is counted as by both the budget and the cap."""
+        return _GEN_ENTRY_BASE_BYTES + 2 * len(key)
+
     def _guard_bytes(self):
         """Footprint of the guard table, counted the way the cap counts it."""
-        return sum(_GEN_ENTRY_BASE_BYTES + 2 * len(key) for key in self._gen)
+        return sum(self._guard_cost(key) for key in self._gen)
 
     def _bump_gen(self, key):
         """Raise one conversation's generation and mark when it happened.
@@ -707,6 +753,12 @@ class ConversationMemory:
         re-admits the reply the user had just withdrawn. Inside the window the byte
         budget is therefore a target rather than a hard wall, with the absolute
         ceiling in ``_GEN_GUARD_CEILING_FACTOR`` as the memory backstop.
+
+        Neither horizon is what protects a request that is open *now*. While
+        begin_request() holds a count for a conversation its guard is exempt from
+        every part of this sweep, because the oldest guard in the table is exactly
+        the one whose provider call is still running, and a flood that arrives
+        after the user's /forget would evict it first.
         """
         now = self._clock()
         horizon = now - self.cfg["gen_guard_seconds"]
@@ -729,12 +781,25 @@ class ConversationMemory:
         # an orphan, so a cap that trimmed orphans purely by age let a stranger
         # flood in the same instant evict exactly the marker that was refusing that
         # user's in-flight answer.
+        # A request thread that died without closing its request would pin a
+        # guard forever, so an in-flight count older than the window in which
+        # anything can still be in flight stops counting.
+        stale = [k for k, v in self._inflight.items() if v[1] <= horizon]
+        for key in stale:
+            self._inflight.pop(key, None)
         budget = self.cfg["gen_guard_bytes"]
         spent = self._guard_bytes()
         if spent <= budget:
             return
-        orphans = [k for k in self._gen if k not in self._store]
+        # A guard whose provider call is still open is not a candidate at any
+        # price: it is the thing refusing an answer that is on its way right now.
+        # Age ordering cannot cover for that, because the request that is still
+        # open belongs to the oldest guard in the table, which is the first one a
+        # flood after the /forget would take.
+        busy = {k for k, v in self._inflight.items() if v[0] > 0}
+        orphans = [k for k in self._gen if k not in self._store and k not in busy]
         stamp = self._guard_stamp
+        cost = self._guard_cost
         expired = sorted((k for k in orphans if stamp(k) <= horizon), key=stamp)
         past_due = sorted((k for k in orphans if horizon < stamp(k) <= protect), key=stamp)
         fresh = sorted((k for k in orphans if stamp(k) > protect), key=stamp)
@@ -745,7 +810,7 @@ class ConversationMemory:
                 return
             self._gen.pop(key, None)
             self._gen_ts.pop(key, None)
-            spent -= _GEN_ENTRY_BASE_BYTES + 2 * len(key)
+            spent -= cost(key)
         # Backstop. A sustained flood inside the protection window can leave the
         # table over budget until entries age out, so there is an absolute ceiling
         # past which even protected guards are dropped, oldest first. That is a
@@ -759,12 +824,17 @@ class ConversationMemory:
         # set with it, including the guard raised a moment ago. Release the oldest
         # protected guards, and no more than it takes to get back under the ceiling:
         # the newest entries are the ones with a provider round trip actually open.
+        # Stop as soon as the table fits, counting each entry as the budget
+        # counts it. Estimating the number of victims from a fixed entry cost
+        # over-evicts whenever the real entry is dearer than the estimate, and
+        # every entry released here is a privacy guarantee given away.
         by_age = sorted(fresh, key=stamp)
-        room = max(1, (spent - ceiling) // _GEN_ENTRY_BASE_BYTES + 1)
-        for key in by_age[:min(room, len(by_age) - 1)]:
+        for key in by_age[:-1]:
+            if spent <= ceiling:
+                return
             self._gen.pop(key, None)
             self._gen_ts.pop(key, None)
-            spent -= _GEN_ENTRY_BASE_BYTES + 2 * len(key)
+            spent -= cost(key)
 
     def _guard_stamp(self, key):
         """Age source for one guard entry, with unknown age read as newest.
@@ -783,6 +853,39 @@ class ConversationMemory:
         """Current generation of a conversation, for a later record_turn call."""
         with self._lock:
             return self._gen.get(key, 0)
+
+    def begin_request(self, key):
+        """Mark that a provider call for this conversation is open.
+
+        Call it where the generation is read, and close it with end_request() in
+        a finally block. While a count is open the guard for that conversation is
+        exempt from the memory cap, which is what makes the /forget refusal
+        independent of how much /forget traffic somebody else generated since.
+        """
+        if not key:
+            return
+        with self._lock:
+            entry = self._inflight.get(key) or [0, self._clock()]
+            entry[0] += 1
+            entry[1] = self._clock()
+            self._inflight[key] = entry
+
+    def end_request(self, key):
+        """Close one open provider call for this conversation."""
+        if not key:
+            return
+        with self._lock:
+            entry = self._inflight.get(key)
+            if not entry:
+                return
+            entry[0] -= 1
+            if entry[0] <= 0:
+                self._inflight.pop(key, None)
+
+    def inflight_count(self):
+        """Open requests, for stats and for tests that pin the bound."""
+        with self._lock:
+            return sum(v[0] for v in self._inflight.values())
 
     def _expired(self, key):
         """True when this conversation is past retention and should not replay."""
@@ -918,7 +1021,8 @@ class ConversationMemory:
                 "max_context_tokens": self.cfg["max_context_tokens"],
                 "store_path": self.store_path,
                 "generation_guards": len(self._gen),
-            "generation_guard_bytes": self._guard_bytes(),
+                "generation_guard_bytes": self._guard_bytes(),
+                "open_requests": self.inflight_count(),
                 "last_usage": dict(self._usage),
             }
 

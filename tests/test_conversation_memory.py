@@ -686,6 +686,28 @@ class TestUsageAndConfig(unittest.TestCase):
         self.assertEqual(mem.cfg["max_turns_per_sender"], 2)
         self.assertEqual(mem.cfg["max_conversations"], 50)
 
+    def test_a_clamped_protection_window_is_reported(self):
+        """An operator who raised protection and got it lowered has to be told.
+
+        gen_protect_seconds is clamped below gen_guard_seconds, so a config that
+        asks for a wide window silently gets a narrow one. The startup warning about
+        slow provider timeouts tells the operator to raise that same setting, which
+        is a loop nobody escapes unless the clamp itself is reported.
+        """
+        lines = []
+        mem = ConversationMemory(mem_cfg(self.tmpdir, gen_guard_seconds=60,
+                                         gen_protect_seconds=500), log=lines.append)
+        self.assertEqual(mem.cfg["gen_guard_seconds"], 60)
+        self.assertEqual(mem.cfg["gen_protect_seconds"], 59)
+        notes = [line for line in lines if "gen_protect_seconds" in line]
+        self.assertEqual(len(notes), 1, lines)
+        self.assertIn("gen_guard_seconds", notes[0])
+        # A window that already sits inside the expiry horizon gets no notice.
+        quiet = []
+        ConversationMemory(mem_cfg(self.tmpdir, gen_guard_seconds=300,
+                                   gen_protect_seconds=120), log=quiet.append)
+        self.assertEqual([line for line in quiet if "gen_protect_seconds" in line], [])
+
     def test_pathological_config_cannot_raise(self):
         # A malformed opt-in block must cost the operator memory, not the bot:
         # the store constructor may never raise into the startup path.
@@ -816,6 +838,192 @@ class TestIsolationAndConcurrency(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(mem.stats()["conversations"], 12)
         self.assertEqual(mem.stats()["turns"], 240)
+
+
+class TestGuardLifetimeUnderPressure(unittest.TestCase):
+    """The guard that refuses a late answer has to survive what the cap does.
+
+    Every check here is about the same failure from a different side: the
+    generation guard is a privacy guarantee held in a capped table, and the
+    pressure on that table comes from other people's traffic.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def test_a_flood_after_the_forget_cannot_evict_the_guard_of_an_open_request(self):
+        """The order of a flood is not a defence, and a budget is not a knob.
+
+        The order that matters is the one a reviewer found: the user sends /forget
+        while a provider call is open, and a stranger flood arrives *after* that.
+        Age ordering then puts the user's guard first in the eviction queue,
+        because it is the oldest guard in the table and it is exactly the guard
+        whose provider call is still running. A byte budget smaller than the flood
+        drops the one entry that is refusing an answer on its way, and the
+        withdrawn exchange is stored again.
+
+        The exemption that holds is "a provider call for this conversation is open
+        right now", counted where the generation is read. A /forget does not open a
+        provider call, so a flood cannot inflate it and no flood size can beat it.
+        """
+        clock = {"t": 1000.0}
+        mem = ConversationMemory(mem_cfg(self.tmp, gen_guard_seconds=300,
+                                         gen_protect_seconds=120, gen_guard_bytes=1040),
+                                 clock=lambda: clock["t"])
+        key = f"mt|{MT}|dm"
+        # The user asks something; the app reads the generation and the provider
+        # call starts.
+        mem.begin_request(key)
+        asked_gen = mem.generation(key)
+        self.assertEqual(asked_gen, 0)
+        # The user changes their mind and sends /forget mid-flight.
+        self.assertEqual(mem.invalidate_sender("mt", MT), 1)
+        self.assertEqual(mem.generation(key), asked_gen + 1)
+        # Strangers flood the bot after the /forget, all at the same instant, so
+        # the user's guard is the oldest in the table and the first victim of the
+        # byte cap.
+        for i in range(300):
+            mem.invalidate_sender("mt", f"!{i:08x}")
+        self.assertGreater(mem.stats()["generation_guard_bytes"], 2080 - 94)
+        # The provider finally answers the request that started before /forget.
+        self.assertFalse(mem.record_turn(key, "asked", "late answer", expect_gen=asked_gen))
+        self.assertEqual(mem.messages_for(key, "x"), [])
+        # The exemption is a count, not a free pass: once the request closes, the
+        # guard is an ordinary old guard and the next flood releases it.
+        mem.end_request(key)
+        self.assertEqual(mem.inflight_count(), 0)
+        for i in range(300, 600):
+            mem.invalidate_sender("mt", f"!{i:08x}")
+        self.assertEqual(mem.generation(key), 0)
+
+    def test_the_in_flight_table_is_bounded_by_concurrency_not_by_traffic(self):
+        """A /forget flood must not grow the table that protects the flood's victims.
+
+        If the exemption were recorded per /forget (or per id seen), an attacker
+        could make it bigger at will, which is the resource the cap exists to
+        bound. Only an open provider request counts, and the number of those is
+        capped by the app's own worker count.
+        """
+        clock = {"t": 1000.0}
+        mem = ConversationMemory(mem_cfg(self.tmp, gen_guard_seconds=300,
+                                         gen_protect_seconds=120, gen_guard_bytes=1040),
+                                 clock=lambda: clock["t"])
+        for i in range(400):
+            mem.invalidate_sender("mt", f"!{i:08x}")
+        self.assertEqual(mem.inflight_count(), 0)
+        self.assertEqual(len(mem._inflight), 0)
+
+    def test_an_unbalanced_in_flight_count_stops_counting_after_the_window(self):
+        """A request thread that died must not pin a guard for the life of the run.
+
+        begin_request() and end_request() are a pair, and a pair that never closes
+        is a bug somewhere else. The sweep stops honouring a count that is older
+        than the longest span anything can still be in flight, so the worst case of
+        a leak is a guard that outlives its window, not a permanent one.
+        """
+        clock = {"t": 1000.0}
+        mem = ConversationMemory(mem_cfg(self.tmp, gen_guard_seconds=60,
+                                         gen_protect_seconds=30, gen_guard_bytes=1040),
+                                 clock=lambda: clock["t"])
+        key = f"mt|{MT}|dm"
+        mem.begin_request(key)
+        self.assertEqual(mem.invalidate_sender("mt", MT), 1)
+        clock["t"] += 30                      # inside the window: still exempt
+        for i in range(60):
+            mem.invalidate_sender("mt", f"!{i:08x}")
+        self.assertEqual(mem.generation(key), 1)
+        self.assertEqual(mem.inflight_count(), 1)
+        clock["t"] += 61                      # no request can still be open
+        for i in range(60, 300):
+            mem.invalidate_sender("mt", f"!{i:08x}")
+        self.assertEqual(mem.inflight_count(), 0)
+        self.assertEqual(mem.generation(key), 0)
+
+    def test_the_ceiling_releases_only_as_many_guards_as_the_budget_needs(self):
+        """Over-eviction spends privacy guarantees the budget never asked for.
+
+        The reclaim pass used to estimate how many guards to drop from a fixed
+        per-entry cost and then drop that many. When a real entry costs more than
+        the estimate, the estimate names too many victims, and each victim is a
+        withdrawn conversation that stops being refused. The table is built under a
+        generous budget and the budget is tightened once, so a single sweep makes
+        the decision and the outcome is a number this test can name: 300 guards at
+        94 accounted bytes down to a 1040 byte budget means a 2080 byte ceiling, 22
+        entries fit, 23 do not, and the sweep must stop there.
+        """
+        clock = {"t": 1000.0}
+        mem = ConversationMemory(mem_cfg(self.tmp, gen_guard_seconds=300,
+                                         gen_protect_seconds=120, gen_guard_bytes=16 * 1024 * 1024),
+                                 clock=lambda: clock["t"])
+        for i in range(300):
+            mem.invalidate_sender("mt", f"!{i:08x}")
+        # The budget counts an entry as 64 bytes plus 2 per character of the key.
+        cost = 64 + 2 * len("mt|!00000000|dm")
+        self.assertEqual(cost, 94)
+        self.assertEqual(mem.stats()["generation_guard_bytes"], 300 * cost)
+        mem.cfg["gen_guard_bytes"] = 1040
+        mem.prune()
+        stats = mem.stats()
+        self.assertEqual(stats["generation_guard_bytes"], 22 * cost)
+        self.assertLessEqual(stats["generation_guard_bytes"], 2 * 1040)
+        self.assertGreater(stats["generation_guard_bytes"] + cost, 2 * 1040)
+        kept = [i for i in range(300) if mem.generation(f"mt|!{i:08x}|dm") == 1]
+        self.assertEqual(len(kept), 22)
+        self.assertEqual(kept[-1], 299)                    # newest always kept
+        self.assertEqual(kept, list(range(kept[0], 300)))  # oldest released
+
+    def test_an_expired_conversation_is_not_resurrected_by_the_next_exchange(self):
+        """What reading refuses, writing must not quietly restore.
+
+        Retention is checked when a conversation is replayed, so an expired
+        conversation never reaches the prompt. It used to still be in the store,
+        and the next exchange appended to it: the answer to the new question was
+        stored with the expired history attached, and the following request saw
+        both.
+        """
+        mem = ConversationMemory(mem_cfg(self.tmp, retention_days=1))
+        key = f"mt|{MT}|dm"
+        mem.record_turn(key, "old question", "old answer")
+        entry = mem._store[key]
+        for turn in entry["turns"]:
+            turn["ts"] = "2020-01-01T00:00:00Z"
+        entry["last_seen"] = "2020-01-01T00:00:00Z"
+        self.assertEqual(mem.messages_for(key, "new question"), [])
+        self.assertTrue(mem.record_turn(key, "new question", "new answer"))
+        self.assertEqual([t["content"] for t in mem.messages_for(key, "x")],
+                         ["new question", "new answer"])
+        self.assertEqual(len(mem._store[key]["turns"]), 2)
+        # Nothing expired is left waiting in the store to be swept later.
+        self.assertEqual(mem.prune(), 0)
+
+    def test_an_exchange_larger_than_the_conversation_budget_destroys_nothing(self):
+        """Refusing to store an oversized exchange is not a licence to trim.
+
+        An exchange bigger than the whole per-conversation budget cannot be stored.
+        The code that noticed this used to store the trimmed result anyway, which is
+        an entry with no turns in it: it occupies one of the max_conversations slots
+        so a real sender can be evicted for an empty record, and when the entry
+        already held a conversation the trim destroyed that conversation on the way
+        to storing nothing.
+        """
+        mem = ConversationMemory(mem_cfg(self.tmp, content_bytes_per_conversation=200,
+                                         max_conversations=2))
+        key = f"mt|{MT}|dm"
+        other = "mt|!00000002|dm"
+        mem.record_turn(key, "small question", "small answer")
+        self.assertFalse(mem.record_turn(key, "q" * 2000, "a" * 2000))
+        self.assertEqual([t["content"] for t in mem.messages_for(key, "x")],
+                         ["small question", "small answer"])
+        # A brand new sender with an oversized exchange leaves no trace at all.
+        self.assertFalse(mem.record_turn(other, "q" * 2000, "a" * 2000))
+        self.assertNotIn(other, mem._store)
+        self.assertEqual(mem.stats()["conversations"], 1)
+        self.assertTrue(all(entry["turns"] for entry in mem._store.values()))
+        # The slot that would have been taken by an empty record is still usable.
+        mem.record_turn(other, "second question", "second answer")
+        self.assertEqual(mem.stats()["conversations"], 2)
+        self.assertEqual([t["content"] for t in mem.messages_for(other, "x")],
+                         ["second question", "second answer"])
 
 
 if __name__ == "__main__":

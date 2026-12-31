@@ -344,8 +344,8 @@ falls back to the default rather than stopping the bot.
 | `store_path` | `data/conversation_memory.json` | — | Where the store is written, relative to the working directory. Must be inside a directory that survives a container rebuild. |
 | `max_store_bytes` | `512000` | 1024–8000000 | Refuses to load a store file larger than this, and trims then refuses to write a snapshot larger than this, so the process can never write a file its next start would reject. |
 | `gen_guard_seconds` | `300` | 5–3600 | How long a `/forget` keeps its marker at all. After this the marker is dropped as useless, because nothing can still be in flight from that conversation. It is not the guarantee window; see `gen_protect_seconds`. |
-| `gen_protect_seconds` | `120` | 1–3600 | How long that marker is **load-bearing**: inside this window the memory cap will not evict it, so a reply that arrives late after `/forget` is still refused. Set it above your provider timeout (the bot warns at startup if a configured timeout is longer). It is clamped below `gen_guard_seconds`. |
-| `gen_guard_bytes` | `16384` | 256–16777216 | Byte budget for those markers, roughly 170 of them at default id length. This is what bounds what a stream of `/forget` from senders who never had a conversation can occupy in memory. |
+| `gen_protect_seconds` | `120` | 1–3600 | How long that marker is **load-bearing**: inside this window the memory cap will not evict it, so a reply that arrives late after `/forget` is still refused. Set it above your provider timeout (the bot warns at startup if a configured timeout is longer). If it is not below `gen_guard_seconds` it is clamped down to one second less, and the clamp is reported at startup rather than applied silently. |
+| `gen_guard_bytes` | `16384` | 256–16777216 | Byte budget for those markers, roughly 170 of them at default id length. This is what bounds what a stream of `/forget` from senders who never had a conversation can occupy in memory. Markers are counted as an estimate (a flat 64 bytes plus 2 per character of the conversation key), so the resident footprint runs about 1.3 times the budget; a table sitting at twice the budget is nearer 45 KB than 32 KB. |
 
 **Scope.** A conversation is keyed by network, principal and scope, never by sender alone,
 and the accepted shapes are narrow:
@@ -381,7 +381,11 @@ whole table works to a byte budget of `gen_guard_bytes`. Inside `gen_protect_sec
 the one currently refusing a reply, so the cap evicts it last, behind everything already expired
 or out of protection, and only a table that has reached twice `gen_guard_bytes` starts releasing
 protected markers, oldest first. A marker for a conversation that still exists is never swept at
-all.
+all, and a marker for a conversation whose provider call is open right now is never released at any
+price. That last exemption is counted rather than aged, and the count cannot be inflated by anyone
+but the bot itself, because `/forget` does not open a provider call. It matters because the
+conversation with a call open is the *oldest* marker in the table, which is the first one an
+age-ordered cap would take when a flood arrives after the `/forget` rather than before it.
 
 A private direct message is never replayed into a channel reply, even with
 `include_channels: true`: the scopes are separate keys. Anything that calls the AI without

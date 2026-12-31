@@ -372,6 +372,39 @@ def main():
           stats2b["generation_guard_bytes"] <= budget,
           json.dumps(stats2b))
 
+    # 12d. The same flood in the other order, which is the one that breaks an
+    #      age-based exemption: the user says /forget while the provider is
+    #      answering, and the stranger flood arrives *after* that. The victim's
+    #      guard is then the oldest in the table, so a cap that respects the
+    #      protection window only by age releases it first, and the withdrawn
+    #      answer is stored again. Nothing the flood can do changes the fact that
+    #      this conversation has a provider request open, which is the property the
+    #      guard is exempt on.
+    key12d = "mt|!000000ac|dm"
+    gen12d = app.conversation_memory.generation(key12d)
+    pause.set()
+    worker12d = threading.Thread(target=lambda: app.parse_incoming_text(
+        "withdrawn first, then flooded", "!000000ac", True, 0, network="meshtastic"),
+        daemon=True)
+    worker12d.start()
+    paused.wait(10)
+    app.parse_incoming_text("/forget", "!000000ac", True, 0, network="meshtastic")
+    for i in range(1000):
+        app.parse_incoming_text("/forget", f"!{0x3000 + i:08x}", True, 0, network="meshtastic")
+    resume.set()
+    worker12d.join(15)
+    pause.clear()
+    paused.clear()
+    resume.clear()
+    stats12d = app.conversation_memory.stats()
+    check("a flood that arrives after the /forget cannot re-admit the withdrawn answer",
+          app.conversation_memory.messages_for(key12d, "x") == []
+          and app.conversation_memory.generation(key12d) > gen12d,
+          json.dumps(stats12d) + " " + json.dumps(app.conversation_memory.messages_for(key12d, "x")))
+    check("the guard table still fits its ceiling with an open request held out of it",
+          stats12d["generation_guard_bytes"] <= ceiling and stats12d["open_requests"] == 0,
+          json.dumps(stats12d))
+
     # 12c. An undersized byte budget must still stop somewhere, and it must pay
     #      for that headroom with the guards that are worth least. Small budget,
     #      real store object, real clock.
@@ -435,7 +468,10 @@ def main():
     # warning is the operator's only notice of the mismatch, so which provider it
     # names matters.
     class _Window:
-        cfg = {"gen_protect_seconds": 120}
+        # The check reads the two guard windows the way the constructor leaves
+        # them: protection is always below expiry, and the warning has to name
+        # both because raising only the first is not achievable on its own.
+        cfg = {"gen_protect_seconds": 120, "gen_guard_seconds": 300}
 
     _TIMEOUT_ATTRS = ("OPENAI_COMPAT_TIMEOUT", "GROK_TIMEOUT", "OPENROUTER_TIMEOUT",
                       "GROQ_TIMEOUT", "DEEPSEEK_TIMEOUT", "MISTRAL_TIMEOUT")
@@ -467,6 +503,27 @@ def main():
         warned = [line for line in printed if "conversation memory" in line]
         check("a named endpoint timeout is covered by the warning too",
               len(warned) == 1 and "endpoint slow" in warned[0] and "400s" in warned[0],
+              f"warned={warned}")
+        printed.clear()
+        # A fractional timeout is legal (requests takes a float) and a value just
+        # over the window is exactly the case the warning exists for.
+        app.AI_ENDPOINTS = {}
+        app.OPENAI_COMPAT_TIMEOUT = 120.75
+        app._memory_guard_timeout_check(_Window())
+        warned = [line for line in printed if "conversation memory" in line]
+        check("a fractional timeout just over the window still warns",
+              len(warned) == 1 and "120.75s" in warned[0],
+              f"warned={warned}")
+        printed.clear()
+        app.OPENAI_COMPAT_TIMEOUT, app.GROK_TIMEOUT = 60, 300
+        app._memory_guard_timeout_check(_Window())
+        warned = [line for line in printed if "conversation memory" in line]
+        # gen_protect_seconds is clamped below gen_guard_seconds, so naming only
+        # the protection window would send the operator to a setting that the
+        # constructor quietly lowers back down.
+        check("the warning names both guard windows",
+              len(warned) == 1 and "gen_protect_seconds" in warned[0]
+              and "gen_guard_seconds" in warned[0] and "300" in warned[0],
               f"warned={warned}")
     except Exception as exc:  # noqa: BLE001
         check("the timeout warning works", False, f"{exc.__class__.__name__}: {exc}")

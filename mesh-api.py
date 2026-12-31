@@ -685,36 +685,48 @@ def _memory_guard_timeout_check(mem):
     at startup, with the number to set.
     """
     window = mem.cfg["gen_protect_seconds"]
+    expiry = mem.cfg["gen_guard_seconds"]
     timeouts = []
+
+    def read_timeout(label, value):
+        # Read as a float: requests accepts a fractional timeout, and a provider
+        # configured at 120.75s really can answer after a 120s window. Truncating
+        # with int() hides exactly the cases the warning exists for.
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            return
+        if seconds > 0:
+            timeouts.append((label, seconds))
+
     for label, value in (("openai_compatible_timeout", OPENAI_COMPAT_TIMEOUT),
                          ("grok_timeout", GROK_TIMEOUT),
                          ("openrouter_timeout", OPENROUTER_TIMEOUT),
                          ("groq_timeout", GROQ_TIMEOUT),
                          ("deepseek_timeout", DEEPSEEK_TIMEOUT),
                          ("mistral_timeout", MISTRAL_TIMEOUT)):
-        try:
-            timeouts.append((label, int(value)))
-        except (TypeError, ValueError):
-            continue
+        read_timeout(label, value)
     for name, ep in (AI_ENDPOINTS or {}).items():
         if isinstance(ep, dict):
-            try:
-                timeouts.append((f"endpoint {name}", int(ep.get("timeout", 60) or 60)))
-            except (TypeError, ValueError):
-                continue
+            read_timeout(f"endpoint {name}", ep.get("timeout", 60) or 60)
     # Compare on the seconds. max() over the pairs alone compares the label first,
     # which names whichever setting sorts last alphabetically while quoting a
     # timeout from a different provider.
     slowest = max((t for t in timeouts if t[1] > window), key=lambda t: t[1], default=None)
     if slowest is not None:
         worst = slowest[1]
+        # Name both knobs. gen_protect_seconds is clamped below gen_guard_seconds
+        # by the constructor, so telling an operator to raise only the first can
+        # ask for a value the code then quietly lowers.
         info_print(f"⚠️ conversation memory: {slowest[0]} can answer after "
-                   f"{slowest[1]}s, longer than gen_protect_seconds={window}s; a reply "
-                   f"that arrives that late after /forget will be stored again. Set "
-                   f"memory.gen_protect_seconds to at least {worst}; under a flood of "
+                   f"{slowest[1]:g}s, longer than gen_protect_seconds={window}s; a reply "
+                   f"that arrives that late after /forget is refused only while its "
+                   f"guard is still held. Set memory.gen_protect_seconds to at least "
+                   f"{worst:g} and memory.gen_guard_seconds above that (protection is "
+                   f"clamped below expiry, currently {expiry}s); under a flood of "
                    f"/forget from stranger ids the cap can only evict guards older "
-                   f"than that window, so a wider gen_guard_bytes keeps more of "
-                   f"them protected.")
+                   f"than the protection window, so a wider gen_guard_bytes keeps "
+                   f"more of them protected.")
 
 
 def _setup_conversation_memory():
@@ -2062,8 +2074,35 @@ def get_ai_response(prompt, provider=None, endpoint=None, sender_id=None):
     its own continuity and is skipped so the same exchange is never stored
     twice."""
     mem_key = _current_memory_key()
-    supports_memory = bool(mem_key) and _memory_supports(provider, endpoint)
-    mem_gen = conversation_memory.generation(mem_key) if supports_memory else None
+    # _current_memory_key() already returns None when the store is off, so the
+    # explicit None check here is about the reader as much as the type checker:
+    # everything below assumes a live store object.
+    supports_memory = (bool(mem_key) and conversation_memory is not None
+                       and _memory_supports(provider, endpoint))
+    if not supports_memory:
+        return _dispatch_ai_prompt(None, False, None, prompt, provider, endpoint, sender_id)
+    mem_gen = conversation_memory.generation(mem_key)
+    # Register the open request before the provider call and close it on every way
+    # out of this function. The guard that refuses a late answer after /forget
+    # lives in a capped table, and the oldest guard in that table is the one whose
+    # provider call is still open, so a flood of /forget from strangers arriving
+    # after the user's own /forget would otherwise free exactly the entry that is
+    # protecting that user. Counting open requests instead relies on nothing the
+    # attacker can inflate: a /forget does not open a provider request.
+    conversation_memory.begin_request(mem_key)
+    try:
+        return _dispatch_ai_prompt(mem_key, True, mem_gen, prompt, provider, endpoint, sender_id)
+    finally:
+        conversation_memory.end_request(mem_key)
+
+
+def _dispatch_ai_prompt(mem_key, supports_memory, mem_gen, prompt, provider, endpoint, sender_id):
+    """Send the prompt on the route it was asked for, then store the exchange.
+
+    Split out of get_ai_response() so the open-request bookkeeping there can be a
+    try/finally around one call: this body has several return paths, and a count
+    left open by an early return would pin a guard until the leak sweep.
+    """
     history = _memory_history(mem_key, prompt, endpoint) if supports_memory else []
     note = _memory_note(mem_key, provider or endpoint, mem_gen) if supports_memory else None
     answer = None
