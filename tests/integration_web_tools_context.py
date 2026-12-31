@@ -138,6 +138,15 @@ def main():
 
     attempted = []
 
+    # One row per pool retirement: (entries abandoned, unfinished count at the
+    # swap, endpoint slots still marked queued). A non-zero row means a section
+    # left work or a held slot behind and the helper swept it up.
+    retirement_log = []
+
+    # Sections that dequeue by hand report a missing entry here instead of blocking
+    # the whole run.
+    hand_dequeue_failures = []
+
     def check(label, ok, detail=""):
         # The total is counted, not written down: a hand-counted number can drift
         # from the checks that actually ran, and a count that quietly exceeds the
@@ -266,15 +275,53 @@ def main():
         check("the next request works after a failed worker start",
               wait_for(lambda: len(sent) >= 1))
 
+        def hand_dequeue(who):
+            """Take one entry off the live queue, with a bound and a receipt.
+
+            Several sections need to be the consumer for a moment in order to put a
+            wrapper in a specific position. An unbounded get() there is a hang risk:
+            if admission refused the job for any reason, this thread waits forever and
+            the run dies at the watchdog with no named failure. A bounded get with a
+            recorded outcome turns that into a check that says which section lost its
+            job. The entry is still settled with task_done() by the caller, because a
+            hand dequeue is exactly the accounting a worker would have done.
+            """
+            try:
+                return app._web_jobs.get(timeout=3.0)
+            except queue_mod.Empty:
+                # Record it and hand back something inert: a section that then drives
+                # the returned value fails its own check, and this names which one.
+                hand_dequeue_failures.append(who)
+                return lambda: None
+
         def drain_web_pool():
             """Retire every web worker so the next submit is the one under test.
 
             The spawn helper hands back an already live worker, so a consumer left
             over from an earlier section both answers the job this section means to
             refuse and runs it, and the result then depends on which section ran
-            last. Handing the pool a new queue is what an obsolete worker notices,
-            and the queue is empty at each point this is called.
+            last. Handing the pool a new queue is what an obsolete worker notices.
+
+            A queue is only ever replaced while it is idle. Swapping one that still
+            holds entries orphans them: the endpoint slot recorded for each stays
+            busy until some later request happens to reclaim it, and the queue keeps
+            an unfinished count that nobody will ever settle, because the consumer
+            that would have called task_done() is the one being retired. Each
+            retirement is recorded so the run asserts that no section needed the
+            helper to sweep up after it, rather than letting the sweep hide the leak.
             """
+            old = app._web_jobs
+            abandoned = 0
+            while True:
+                try:
+                    old.get_nowait()
+                except queue_mod.Empty:
+                    break
+                abandoned += 1
+                old.task_done()
+            stranded = [key for key, state in app._web_endpoint_busy.items()
+                        if state.get("phase") == "queued"]
+            retirement_log.append((abandoned, old.unfinished_tasks, tuple(stranded)))
             app._web_jobs = queue_mod.Queue(maxsize=app._web_queue_maxsize())
             return wait_for(lambda: not [t for t in threading.enumerate()
                                          if t.name == "web-tools-worker"
@@ -395,7 +442,13 @@ def main():
         with redirect_stdout(io.StringIO()):
             first = app._submit_web_job(lambda: theft2.append("stale ran"), stolen_key,
                                         "meshtastic", "!0000001c", lambda _t: None)
-            stale_wrapper = app._web_jobs.get()        # a worker has taken this job
+            stale_wrapper = hand_dequeue("stale-wrapper")
+            # The entry was taken by hand rather than by a consumer, so the
+            # accounting a worker would have done in its finally block is done here.
+            # An entry this section removed without settling stays outstanding on
+            # the live queue for the rest of the run, and any later check that asks
+            # that queue whether it is idle is then reading about this section.
+            app._web_jobs.task_done()
             # ... and that worker is gone before the wrapper ran, so the endpoint
             # is handed to the next arrival instead.
             stale_state = app._web_endpoint_busy.pop(stolen_key)
@@ -428,6 +481,13 @@ def main():
               and theft2 == [],
               f"drained={drained_here} first={first!r} third={third!r} "
               f"held_is_live={held_after is live_state} phase={phase_after} theft={theft2}")
+        # This section put a fabricated slot on the endpoint to drive the check, so
+        # this is where it takes it back. A held slot outlives its section in the
+        # only way that matters: the endpoint stays "busy" for every later check, and
+        # a later arrival is refused for a reason this section invented.
+        released2 = app._web_endpoint_busy.pop(stolen_key, None)
+        check("the fabricated endpoint slot from the dispossession section is released",
+              released2 is live_state, f"released={released2 is not None}")
 
         # The other half of the same window: a wrapper that is already in flight when
         # the bookkeeping for its endpoint is handed to somebody new must not take
@@ -463,7 +523,7 @@ def main():
             with redirect_stdout(io.StringIO()):
                 mine = app._submit_web_job(blocking_job, swap_key, "meshtastic", "!0000001e",
                                            lambda _t: None)
-                running_wrapper = app._web_jobs.get()
+                running_wrapper = hand_dequeue("running-wrapper")
                 # This section takes the entry by hand instead of letting a worker
                 # consume it, so the accounting the worker would have done in its
                 # finally block has to be done here. Leaving it outstanding makes the
@@ -523,7 +583,7 @@ def main():
                 waiting_first = app._submit_web_job(
                     lambda: waiting_ran.append("waiting ran"), waiting_key,
                     "meshtastic", "!0000001f", lambda _t: None)
-            waiting_wrapper = app._web_jobs.get()
+            waiting_wrapper = hand_dequeue("waiting-wrapper")
             app._web_jobs.task_done()
         finally:
             app._start_web_worker_locked = real_launcher4
@@ -531,23 +591,49 @@ def main():
 
         waiting_thread = threading.Thread(target=waiting_wrapper, name="waiting-wrapper")
         other_owner = {"cancel": False, "phase": "queued", "worker": None}
+
+        # The rule being tested is about where the decision sits relative to the
+        # lock, so the fixture has to observe the lock itself rather than infer it.
+        # A thread's innermost frame cannot tell "blocked acquiring the pool lock"
+        # from "paused about to evaluate the guard outside it", and those two cases
+        # are exactly the fix and the fault: an instrumented mutant that decides
+        # before the lock presents the same frame as a correctly parked wrapper, and
+        # a frame check passes on it. This stand-in records entry into acquire()
+        # before forwarding to the real lock, so the ownership handover below happens
+        # once the wrapper has provably reached the lock call and is stuck there.
+        class ObservedLock:
+            def __init__(self, real):
+                self._real = real
+                self.entered = threading.Event()
+
+            def acquire(self, *args, **kwargs):
+                self.entered.set()
+                return self._real.acquire(*args, **kwargs)
+
+            def release(self):
+                return self._real.release()
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *exc):
+                self.release()
+
+        observed_lock = ObservedLock(app._web_pool_lock)
+        real_pool_lock = app._web_pool_lock
+        app._web_pool_lock = observed_lock
         waiting_parked = False
-        app._web_pool_lock.acquire()
         try:
-            waiting_thread.start()
-            # A thread blocked in a lock acquisition has its caller as the innermost
-            # frame, so an innermost frame of "wrapper" says this one has reached the
-            # critical section and cannot have run a search yet.
-            def wrapper_is_parked():
-                ident = waiting_thread.ident
-                if ident is None:
-                    return False
-                frame = sys._current_frames().get(ident)
-                return frame is not None and frame.f_code.co_name == "wrapper"
-            waiting_parked = wait_for(wrapper_is_parked, timeout=3.0)
-            app._web_endpoint_busy[waiting_key] = other_owner
+            real_pool_lock.acquire()
+            try:
+                waiting_thread.start()
+                waiting_parked = wait_for(lambda: observed_lock.entered.is_set(), timeout=3.0)
+                app._web_endpoint_busy[waiting_key] = other_owner
+            finally:
+                real_pool_lock.release()
         finally:
-            app._web_pool_lock.release()
+            app._web_pool_lock = real_pool_lock
         waiting_thread.join(10)
         held_other = app._web_endpoint_busy.get(waiting_key)
         app._web_endpoint_busy.pop(waiting_key, None)
@@ -591,6 +677,20 @@ def main():
         # because a reclaim that freed a slot without withdrawing the job is a
         # different rule than the one this harness documents.
         drain_web_pool()
+        # The replacement worker is parked on purpose. With a real consumer running,
+        # it can take the reclaimed job and finish it before this thread looks, and
+        # then the endpoint legitimately holds no queued entry any more: the check
+        # would fail on correct code because of how fast the machine was, which is
+        # the same as having no check.
+        park5 = threading.Event()
+
+        def parked_nonpolling_launcher5(jobs_arg):
+            t = threading.Thread(target=lambda: park5.wait(10), name="web-tools-worker")
+            t.start()
+            return t
+
+        real_launcher5 = app._start_web_worker_locked
+        app._start_web_worker_locked = parked_nonpolling_launcher5
         app._web_worker = None
         gone_worker = threading.Thread(target=lambda: None, name="web-tools-worker")
         gone_worker.start()
@@ -599,16 +699,26 @@ def main():
         app._web_endpoint_busy.pop(reclaim_key, None)
         abandoned = {"cancel": False, "phase": "queued", "worker": gone_worker}
         app._web_endpoint_busy[reclaim_key] = abandoned
-        with redirect_stdout(io.StringIO()):
-            reclaimed = app._submit_web_job(lambda: None, reclaim_key, "meshtastic",
-                                            "!00000020", lambda _t: None)
-        now_held = app._web_endpoint_busy.get(reclaim_key) or {}
-        check("a reclaim that frees a slot also withdraws the job that held it",
-              reclaimed is None and abandoned["cancel"] is True
-              and now_held is not abandoned and now_held.get("phase") == "queued",
-              f"first={reclaimed!r} cancelled={abandoned['cancel']} "
-              f"new_owner={now_held is not abandoned}")
+        try:
+            with redirect_stdout(io.StringIO()):
+                reclaimed = app._submit_web_job(lambda: None, reclaim_key, "meshtastic",
+                                                "!00000020", lambda _t: None)
+            now_held = app._web_endpoint_busy.get(reclaim_key) or {}
+            check("a reclaim that frees a slot also withdraws the job that held it",
+                  reclaimed is None and abandoned["cancel"] is True
+                  and now_held is not abandoned and now_held.get("phase") == "queued",
+                  f"first={reclaimed!r} cancelled={abandoned['cancel']} "
+                  f"new_owner={now_held is not abandoned}")
+        finally:
+            app._start_web_worker_locked = real_launcher5
+            park5.set()
         app._web_endpoint_busy.pop(reclaim_key, None)
+        # The reclaimed job is the one entry this section put on the queue, and the
+        # parked worker never went looking for it, so settle it here rather than
+        # leaving it for a retirement to sweep up.
+        orphan = hand_dequeue("reclaim-section")
+        app._web_jobs.task_done()
+        del orphan
         drain_web_pool()
 
         # A worker that is alive but retiring must not be counted as the consumer of
@@ -768,6 +878,17 @@ def main():
         check("the written-zero warning says what a zero depth really means",
               "using 1." in out0 and "unbounded" in out0 and "hold no job" not in out0,
               out0.strip())
+        # The explanation exists in three other places as well: the warning a user
+        # sees is not the only text an operator reads, and the comments at the
+        # validation and at the queue builder are where a future edit silently
+        # reverts to the wrong reason. Read the file, so an edit to the prose is a
+        # check failure rather than a plausible looking comment.
+        module_src = open(app.__file__, encoding="utf-8").read()
+        stale = [phrase for phrase in ("hold no job", "cannot hold a job",
+                                      "silently disable") if phrase in module_src]
+        check("the source comments about a written zero depth agree with the warning",
+              not stale and module_src.count("unbounded") >= 3,
+              f"stale={stale} unbounded_mentions={module_src.count('unbounded')}")
         # The ceiling is behaviour, not prose: an oversize depth must be clamped
         # where the queue is built, or a config typo turns into an unbounded
         # backlog of radio replies.
@@ -860,24 +981,146 @@ def main():
               f"live={len(live_workers)} errors={[str(e) for e in errors][:3]} "
               f"names={sorted({t.name for t in threading.enumerate() if t.name.startswith('web-tools')})}")
 
-        # ---- 13. a full backlog must not wedge the feature shut ----
+        # ---- 13. refused starts must accumulate nothing on the live queue ----
         # With thread creation failing, jobs are refused and nothing is queued.
         # The old order consulted the queue depth first, so after max_queue
         # refusals every later request was told the feature was *busy* forever,
         # even once threads could start again, and the stale entries sat there.
+        # All six attempts have to land on one queue: building a fresh queue between
+        # attempts resets the very backlog this section is about, so the count that
+        # matters here is the one this queue reports.
+        drain_web_pool()
         threading.Thread.start = _refusing_start
+        refused13 = []
         try:
-            for _ in range(6):
-                app._web_worker = None
-                app._web_jobs = queue_mod.Queue(maxsize=app._web_queue_maxsize())
-                refused13 = app._submit_web_job(lambda: None, "http://127.0.0.1:9",
-                                                "meshtastic", "!00000016", lambda _t: None)
+            app._web_worker = None
+            for i in range(6):
+                log13 = io.StringIO()
+                with redirect_stdout(log13):
+                    refused13.append(app._submit_web_job(
+                        lambda: None, f"http://127.0.0.1:9{10 + i}", "meshtastic",
+                        f"!000000{10 + i}", lambda _t: None))
+            queue13 = app._web_jobs
         finally:
             threading.Thread.start = real_start
-        check("a full backlog of stale entries reports unavailable, not busy, and stays empty",
-              refused13 is not None and "unavailable" in refused13.lower()
-              and app._web_jobs.qsize() == 0,
-              f"refused={refused13!r} qsize={app._web_jobs.qsize()}")
+        check("six failed starts on one queue all report unavailable and queue nothing",
+              all(isinstance(a, str) and "unavailable" in a.lower()
+                  and "already running" not in a for a in refused13)
+              and queue13.qsize() == 0 and queue13.unfinished_tasks == 0
+              and not any(s.get("phase") == "queued" for s in app._web_endpoint_busy.values()),
+              f"answers={sorted(set(refused13))} qsize={queue13.qsize()} "
+              f"unfinished={queue13.unfinished_tasks}")
+
+        # ---- 13b. an inert backlog is reported as a backlog, then recovers ----
+        # A worker that dies after starting is the case the reclaim rule exists for:
+        # the accepted entries stay on the queue with nobody to read them and their
+        # endpoint slots stay held. Refusing on queue depth alone would keep the
+        # feature shut after the last of those workers went away, so a further
+        # arrival still asks for a worker and is told "unavailable ... in a moment"
+        # rather than "already running". Recovery then has to happen on this same
+        # queue, which is what a section that rebuilt the queue each time could not
+        # show: the withdrawn entries have to drain without ever reaching the search
+        # backend, the queue's own accounting has to settle back to zero, and a later
+        # request has to be accepted and answered.
+        drain_web_pool()
+
+        def dying_launcher(jobs_arg):
+            # A thread named like the worker that exits without ever polling: the
+            # post-start death, not a failed start. It is recorded as the pool's
+            # worker exactly as the real helper would, so the reclaim rule sees a
+            # dead recorded worker on a queued entry.
+            th = threading.Thread(target=lambda: threading.Event().wait(0.3),
+                                  name="web-tools-worker", daemon=True)
+            th.start()
+            app._web_worker = th
+            app._web_worker_queue = jobs_arg
+            return th
+
+        inert_ran = []
+        depth13 = app._web_queue_maxsize()
+        accepted13 = []
+        real_launcher13 = app._start_web_worker_locked
+        app._start_web_worker_locked = dying_launcher
+        try:
+            for i in range(depth13):
+                key13 = f"http://127.0.0.1:4{i}"
+                log13b = io.StringIO()
+                with redirect_stdout(log13b):
+                    taken = app._submit_web_job(lambda: inert_ran.append(key13), key13,
+                                                "meshtastic", f"!000000{40 + i}",
+                                                lambda _t: None)
+                if taken is None:
+                    accepted13.append(key13)
+                wait_for(lambda: app._web_worker is None or not app._web_worker.is_alive(),
+                         timeout=2.0)
+            full13 = app._web_jobs.qsize()
+            log13b = io.StringIO()
+            with redirect_stdout(log13b):
+                overflow13 = app._submit_web_job(lambda: inert_ran.append("overflow"),
+                                                 "http://127.0.0.1:49", "meshtastic",
+                                                 "!00000049", lambda _t: None)
+            # Each endpoint withdraws its own stale entry by arriving again, which is
+            # what frees its slot; the arrival itself is still refused for depth.
+            withdrawn13 = []
+            for i, key13 in enumerate(accepted13):
+                log13b = io.StringIO()
+                with redirect_stdout(log13b):
+                    withdrawn13.append(app._submit_web_job(
+                        lambda: inert_ran.append("took over"), key13, "meshtastic",
+                        f"!000000{40 + i}", lambda _t: None))
+        finally:
+            app._start_web_worker_locked = real_launcher13
+        check("a queue filled by workers that died after starting reports the backlog",
+              len(accepted13) == depth13 and full13 == depth13
+              and isinstance(overflow13, str) and "unavailable" in overflow13.lower()
+              and "already running" not in overflow13
+              and all(isinstance(a, str) and "already running" not in a for a in withdrawn13)
+              and inert_ran == []
+              and not any(k in app._web_endpoint_busy for k in accepted13),
+              f"accepted={len(accepted13)} qsize={full13} overflow={overflow13!r} "
+              f"again={sorted(set(withdrawn13))} ran={inert_ran}")
+        # Wait for the last worker started during the fill to exit. The spawn helper
+        # reuses a live worker on the same queue, which is correct behaviour and
+        # would otherwise hand back the very thread that is about to die.
+        died13 = wait_for(lambda: app._web_worker is None
+                          or not app._web_worker.is_alive(), timeout=3.0)
+        woke13 = None
+        log13b = io.StringIO()
+        with redirect_stdout(log13b):
+            woke13 = app._ensure_web_worker()
+        drained13 = wait_for(lambda: app._web_jobs.qsize() == 0
+                             and app._web_jobs.unfinished_tasks == 0, timeout=10.0)
+        check("the same queue recovers: withdrawn entries drain without a search",
+              died13 and woke13 is not None and drained13 and inert_ran == []
+              and app._web_jobs.qsize() == 0 and app._web_jobs.unfinished_tasks == 0,
+              f"died={died13} worker={woke13 is not None} drained={drained13} "
+              f"qsize={app._web_jobs.qsize()} unfinished={app._web_jobs.unfinished_tasks} "
+              f"ran={inert_ran}")
+        replied13 = []
+        with redirect_stdout(io.StringIO()):
+            again13 = app._submit_web_job(lambda: "denver is about a mile high",
+                                          "http://127.0.0.1:49", "meshtastic",
+                                          "!00000049", lambda text: replied13.append(text))
+        answered13 = wait_for(lambda: bool(replied13), timeout=5.0)
+        check("a request after the recovery is accepted and answered on that same queue",
+              again13 is None and answered13 and replied13 == ["denver is about a mile high"]
+              and app._web_jobs.qsize() == 0 and app._web_jobs.unfinished_tasks == 0
+              and "http://127.0.0.1:49" not in app._web_endpoint_busy,
+              f"first={again13!r} replies={replied13} qsize={app._web_jobs.qsize()} "
+              f"unfinished={app._web_jobs.unfinished_tasks}")
+
+        # Every retirement above has to find the pool idle. If a section leaves an
+        # entry on the queue or an endpoint slot marked queued, replacing the queue
+        # hides it: the entry is never run and never accounted, and the slot stays
+        # busy. The helper sweeps such leftovers so the run can finish, and this is
+        # where the sweep is reported instead of trusted.
+        check("no section lost a job while dequeuing by hand",
+              not hand_dequeue_failures, f"missing={hand_dequeue_failures}")
+
+        dirty = [row for row in retirement_log if any(row)]
+        check("no pool retirement had to sweep up an entry or a held slot",
+              bool(retirement_log) and not dirty,
+              f"retirements={len(retirement_log)} dirty={dirty}")
 
         total = len(attempted)
         print(f"\n{total - len(failures)}/{total} checks passed")

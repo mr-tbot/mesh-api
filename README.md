@@ -402,9 +402,11 @@ outbound request from the machine that runs your radios.
   answers, including those from the built-in AI command, run on one bounded worker
   thread so the radio keeps receiving while a search is in flight.
 - Per-request budgets cap model calls (at most 3), search calls (2), search text
-  (3,200 characters) and total time (30 seconds); rate limits cap requests per sender
-  and per minute. Searched text is passed as data, is not stored, and is not replayed
-  into later turns.
+  (3,200 characters) and total time (30 seconds by default, applied per operation: every
+  model call and search gets only the time left, and nothing new starts after the
+  deadline, but an operation already in flight is not cut short). Rate limits cap
+  requests per sender and per minute. Searched text is passed as data, is not stored,
+  and is not replayed into later turns.
 - Searched pages can still contain text meant to steer the model, and the query and
   your egress address reach the search engine. Read the caveats before turning it on
   for a public channel.

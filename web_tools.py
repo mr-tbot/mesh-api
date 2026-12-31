@@ -45,6 +45,30 @@ _WARN_LOCK = threading.Lock()
 _warned_missing_ddgs = False
 
 
+def _is_finite_positive(value) -> bool:
+    """Is this a usable number of seconds, asked in a way that cannot raise?
+
+    math.isfinite() converts its argument, and a JSON integer can be far larger
+    than a float without being invalid JSON: Python integers are unbounded, so a
+    hand-edited "deadline_seconds" such as 1e400 spelled out in full reaches this
+    check as an int and math.isfinite() raises OverflowError on it. That exception
+    escapes the caller's ValueError handler and takes the whole application down at
+    startup over one bad number, which is no longer a config problem.
+
+    Converting here is the right test rather than a workaround, because the value is
+    only ever used as a float: the deadline is computed as clock() + seconds, and
+    that addition raises the same OverflowError later, per request, if an
+    unrepresentable integer is accepted now. So an integer too large to become a
+    float is rejected as the unusable config it is, and the feature stays off.
+    """
+    if isinstance(value, int):
+        try:
+            value = float(value)
+        except OverflowError:
+            return False
+    return math.isfinite(value) and value > 0
+
+
 @dataclass(frozen=True)
 class WebToolsConfig:
     enabled: bool = False
@@ -68,7 +92,7 @@ class WebToolsConfig:
         if not isinstance(self.region, str) or not re.fullmatch(r'[a-z]{2}-[a-z]{2}', self.region):
             raise ValueError('web_tools.region must be a region such as us-en or wt-wt')
         if (type(self.deadline_seconds) not in (float, int)
-                or not math.isfinite(self.deadline_seconds) or self.deadline_seconds <= 0):
+                or not _is_finite_positive(self.deadline_seconds)):
             raise ValueError('web_tools.deadline_seconds must be finite and positive')
         for name, minimum in (
             ('max_tool_calls', 0), ('max_tool_rounds', 0), ('max_results', 1),

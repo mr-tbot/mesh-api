@@ -235,7 +235,7 @@ handled before it on the same thread.
 | `max_results` | 5 | Search hits returned to the model. |
 | `max_snippet_chars` | 360 | Per-hit snippet length. |
 | `max_result_chars` | 3200 | Total search text added to one request. |
-| `deadline_seconds` | 30 | Whole-request deadline, including model calls and searches. |
+| `deadline_seconds` | 30 | Deadline for the whole request, model calls and searches included. It is enforced per operation: each model POST and each search gets only the time left, and no new work starts once it has passed. It cannot cut short an operation that is already in flight, so a slow provider can still answer a moment after the deadline. |
 | `per_sender_per_minute` | 2 | Admissions per radio sender per minute. |
 | `global_per_minute` | 12 | Admissions across the installation per minute. |
 | `max_queue` | 3 | Jobs allowed to wait (1 to 32; at least one, plus the one in flight). A written `0` is accepted and treated as 1 with a warning, because `0` means *unbounded* to the queue object, which is the opposite of what writing 0 looks like. |
@@ -283,9 +283,13 @@ the work that follows.
   unanswered until you ask again.
 - A searched answer is put through the same output sanitizer and length limit as every
   other AI reply.
-- Requests are never redirected: a model endpoint that answers with a redirect gets an
-  error rather than a second POST carrying the same API key to a different host. (The
-  plain senders keep their existing behaviour; this only applies to tool rounds.)
+- Tool rounds never follow a redirect: a model endpoint that answers with one gets an
+  error instead of a second request to a host the operator never configured. This is not
+  about the API key alone — `requests` drops the `Authorization` header when a redirect
+  changes host, but it still follows the redirect and still returns the redirected body,
+  and search results are already untrusted text that can point at another page. Refusing
+  the redirect bounds where a tool round can go instead of relying on one header detail.
+  (The plain senders keep the `requests` default; this applies only to tool rounds.)
 
 Web fetch (`web_fetch`) is deliberately **not** part of this. Fetching a model-chosen
 URL from a machine that also holds your configuration and talks to your radios needs

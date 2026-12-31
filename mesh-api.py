@@ -581,8 +581,9 @@ _WEB_TOOLS_BOOL_KEYS = ("enabled", "allow_dms", "allow_channels")
 _WEB_TOOLS_BOOL_DEFAULTS = {"enabled": False, "allow_dms": True, "allow_channels": False}
 # Bounds the operator cannot push past, whatever config.json says.
 # max_queue: the documented range is 1..32. Values outside it are clamped rather
-# than rejected, and a 0 is clamped up to 1, because a zero-depth queue would
-# silently disable the feature while leaving it switched on.
+# than rejected. A written 0 is clamped up to 1 because Queue(maxsize=0) is an
+# unbounded queue, which is the opposite of what a depth of 0 looks like, so the
+# bound the operator meant to set would simply not exist.
 _WEB_TOOLS_LIMITS = {"max_queue": (1, 32)}
 _WEB_TOOLS_LIMIT_DEFAULTS = {"max_queue": 3}
 
@@ -1715,10 +1716,16 @@ def _ai_request_text(url, headers, payload, timeout, provider_name):
             print(f"⚠️ {provider_name} error: {status} => {response.text}")
             return None
         if response.parsed is None:
-            # A success status whose body is not JSON. The sender always reached
-            # this through r.json(), so re-raising the decoder's own exception
-            # keeps the one diagnostic line identical to what it has always been.
-            raise response.decode_error or ValueError("response body is not JSON")
+            # A success status whose body is not a usable chat completion. When the
+            # body would not decode at all, main reached this through r.json(), so
+            # re-raising the decoder's own exception keeps that diagnostic line
+            # exactly as it has always been. A body that decoded to JSON null is a
+            # different complaint and gets its own wording: the body decoded, so the
+            # line cannot say it was not JSON, and an operator reading that would go
+            # looking for a broken serializer rather than a provider that answered
+            # with the wrong document.
+            raise response.decode_error or ValueError(
+                "response body is JSON null, not a chat completion")
         dprint(f"{provider_name} raw => {response.parsed}")
         return _ai_extract_text(response.parsed)
     except Exception as e:
@@ -2103,7 +2110,11 @@ def _setup_web_tools():
         # the same sanitizer keeps a searched answer shaped like every other
         # answer instead of putting raw model output on the air.
         web_tools = WebTools(WebToolsConfig(**kwargs), sanitize=sanitize_model_output)
-    except (TypeError, ValueError) as e:
+    except (TypeError, ValueError, OverflowError) as e:
+        # Anything the config can make this raise is a config problem, and the
+        # answer is the same: say what was wrong, leave the feature off, and let the
+        # rest of the application start. A number this file cannot represent should
+        # not be able to stop the radio from connecting.
         WEB_TOOLS_STATUS = "invalid config"
         print(f"⚠️ Ignoring web_tools config: {e}")
         return None
@@ -2202,12 +2213,18 @@ def _complete_with_web_tools(prompt, route, provider_label, timeout,
     url, headers = _ai_base_url(base_url), _ai_headers(api_key)
 
     def post(_payload, *, timeout=None):
-        # complete() passes a per-call timeout that never exceeds the request
-        # timeout, so the plain POST keeps the endpoint's own limit. Redirects are
-        # refused here (the plain sender keeps its existing behaviour): following
-        # one would hand the same bearer token to a host the operator never
+        # complete() hands in the budget left for this POST: the request deadline
+        # minus whatever the turn has already used, never more than the endpoint's
+        # own timeout. It has to be the number that reaches the socket. Taking the
+        # endpoint timeout here instead would let one round of a search turn hold a
+        # connection open for the full provider limit after the deadline had passed,
+        # so web_tools.deadline_seconds would bound only the gaps between calls,
+        # which is not what the setting says it does.
+        eff = eff_timeout if timeout is None else min(float(timeout), float(eff_timeout))
+        # Redirects are refused here (the plain sender keeps its existing behaviour):
+        # following one would hand the same bearer token to a host the operator never
         # configured, and a search round can already be steered by page content.
-        return _ai_post(url, headers, _payload, eff_timeout, provider_label,
+        return _ai_post(url, headers, _payload, eff, provider_label,
                         allow_redirects=False)
 
     return web_tools.complete(payload, post, timeout=eff_timeout,
@@ -2218,8 +2235,9 @@ def _complete_with_web_tools(prompt, route, provider_label, timeout,
 def _web_queue_maxsize():
     """Queue depth from config, clamped, and never zero.
 
-    A zero-depth queue cannot hold a job at all, so every request would come back
-    "busy"; the clamp floor is one queued job plus the one in flight.
+    A written zero is not "no room": Queue(maxsize=0) is unbounded, so taking the
+    written value at face value would leave the queue with no bound at all rather
+    than no capacity. The clamp floor is one queued job plus the one in flight.
     """
     cfg = WEB_TOOLS_CONFIG if isinstance(WEB_TOOLS_CONFIG, dict) else {}
     return _effective_int_setting(cfg, "max_queue")
