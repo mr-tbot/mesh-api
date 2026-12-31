@@ -141,12 +141,26 @@ def write_config(rundir):
         json.dump(cfg, handle, indent=2)
 
 
+def _answers(app):
+    """Sent lines that are a turn's answer.
+
+    The search progress note is not one. It goes out before the answer, so a wait
+    that counts every sent line returns while a searched turn is still in flight, and
+    a check that then looks for an absent follow-up request passes for the wrong
+    reason: with the note added, section 7 read its own notice as the reply and went
+    quiet, which let a followed-redirect fault walk away green. Counting answers keeps
+    the waits honest now that a searched turn produces two lines.
+    """
+    note = getattr(app, "WEB_TOOLS_PROGRESS_TEXT", "")
+    return [s for s in sent if note not in s]
+
+
 def wait_for_replies(app, count, timeout=10.0):
     """Web answers arrive from the worker thread; wait for them, briefly."""
     deadline = time.monotonic() + timeout
-    while len(sent) < count and time.monotonic() < deadline:
+    while len(_answers(app)) < count and time.monotonic() < deadline:
         time.sleep(0.05)
-    return len(sent) >= count
+    return len(_answers(app)) >= count
 
 
 def wait_for(pred, timeout=8.0):
@@ -222,9 +236,12 @@ def main():
                                         network="meshtastic")
     check("DM answer was handed to the worker, not sent inline",
           handed_off is app.WEB_TOOLS_ASYNC, repr(handed_off))
-    # Two messages now: the progress note, then the searched answer. Waiting for one
-    # would return the moment the note lands and read the arrays mid-turn.
-    check("worker replied on the radio path", wait_for_replies(app, 2), f"sent={sent}")
+    # The searched turn produces two sends, the note and then the answer, and
+    # wait_for_replies counts answers rather than sends. Waiting for two sends here
+    # would make the note and the answer stand in for each other everywhere else in
+    # this file, and that is what let the redirect pin in section 7 go quiet when the
+    # note was added.
+    check("worker replied on the radio path", wait_for_replies(app, 1), f"sent={sent}")
     check("search ran through the injected backend", searches == ["denver elevation"],
           str(searches))
     check("two model requests: the call, then the answer", len(bodies) == 2, str(len(bodies)))
@@ -283,7 +300,10 @@ def main():
     #    tools, even right after a DM that did, and even when it asks for them.
     reset()
     app.parse_incoming_text("how high is Denver?", "!11223344", True, 0, network="meshtastic")
-    wait_for_replies(app, 2)
+    # Drain the DM turn properly before the context-free call: the note is not the
+    # answer, and the pool being idle is the real signal that the turn is over.
+    wait_for_replies(app, 1)
+    wait_for_idle(app, timeout=10.0)
     reset()
     out = app.get_ai_response("what is the elevation of Denver?", allow_tools=True,
                               sender_id="!11223344", network="meshtastic")
@@ -380,6 +400,22 @@ def main():
     plain_mode["on"] = False
     check("an answer the model gives from memory sends no progress note",
           got_plain and len(sent) == 1 and "looking that up" not in sent[0], str(sent))
+
+    # The searched turn has to end with its answer, not with the note. This is the
+    # ordering the waits in this file now depend on: the note is the first line of a
+    # searched turn and never the last.
+    reset()
+    app.parse_incoming_text("how high is Denver?", "!00000011", True, 0, network="meshtastic")
+    settled = wait_for_idle(app, timeout=10.0)
+    check("a searched turn ends with its answer rather than with the progress note",
+          settled and len(sent) == 2 and "looking that up" in sent[0]
+          and "looking that up" not in sent[-1], str(sent))
+    # The waits in this file are only honest if the helper really separates the two
+    # lines, so the helper is checked rather than trusted. A fixture that counts the
+    # note as an answer is a fixture that stops noticing faults: that is exactly how
+    # the redirect pin in section 7 went quiet when the note was added.
+    check("the harness does not read the progress note as the turn's answer",
+          len(_answers(app)) == 1 and len(sent) == 2, f"answers={_answers(app)} sent={sent}")
 
     reset()
     app.WEB_TOOLS_CONFIG["progress_notice"] = False

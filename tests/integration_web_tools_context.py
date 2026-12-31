@@ -161,6 +161,16 @@ def main():
 
         app.time = NoSleepTime()
 
+        def answers():
+            """Sends that are a turn's answer, not the search progress note.
+
+            A searched turn now sends the note before its answer, so a wait on `sent`
+            can be satisfied by the note and an index into `sent` can read the note's
+            destination instead of the answer's. Element 4 is the text.
+            """
+            note = getattr(app, "WEB_TOOLS_PROGRESS_TEXT", "")
+            return [s for s in sent if note not in s[4]]
+
         def fake_dispatch(network, text, is_direct, dest, channel_idx, reply_target=None):
             sent.append((network, bool(is_direct), channel_idx, dest, text, reply_target))
 
@@ -174,8 +184,8 @@ def main():
         bodies.clear()
         sent.clear()
         app.parse_incoming_text("how high is denver", "!0000000a", True, 0, network="meshtastic")
-        ok_dm = wait_for(lambda: len(sent) >= 1)
-        dm = sent[0] if sent else None
+        ok_dm = wait_for(lambda: len(answers()) >= 1)
+        dm = answers()[0] if sent else None
         tool_rounds = sum(1 for b in bodies if "tools" in b)
         check("DM search runs a tool round", tool_rounds >= 1, f"{len(bodies)} request(s)")
         check("DM search is answered off the receive thread, in the DM",
@@ -230,8 +240,8 @@ def main():
         sent.clear()
         app.parse_incoming_text("how high is denver", "!0000000d", False, 1, network="meshtastic")
         ok_ch = wait_for(lambda: any("tools" in b for b in bodies))
-        ok_ch_sent = wait_for(lambda: len(sent) >= 1)
-        ch = sent[0] if sent else None
+        ok_ch_sent = wait_for(lambda: len(answers()) >= 1)
+        ch = answers()[0] if sent else None
         check("enabled channel agent gets a tool round", ok_ch, f"{len(bodies)} request(s)")
         check("searched channel answer is delivered back on that channel",
               ok_ch_sent and ch[0] == "meshtastic" and ch[1] is False and ch[2] == 1, str(ch))
@@ -286,7 +296,7 @@ def main():
         sent.clear()
         app.parse_incoming_text("how high is denver", "!00000010", True, 0, network="meshtastic")
         check("the next request works after a failed worker start",
-              wait_for(lambda: len(sent) >= 1))
+              wait_for(lambda: len(answers()) >= 1))
 
         def hand_dequeue(who):
             """Take one entry off the live queue, with a bound and a receipt.
@@ -810,15 +820,15 @@ def main():
         sent.clear()
         cmd_answer = app.parse_incoming_text(ai_cmd + " how high is denver", "!00000013",
                                              True, 0, network="meshtastic")
-        ok_cmd = wait_for(lambda: len(sent) >= 1)
+        ok_cmd = wait_for(lambda: len(answers()) >= 1)
         check("built-in AI slash command hands off to the worker",
               cmd_answer is app.WEB_TOOLS_ASYNC, repr(cmd_answer))
         check("the searched slash-command answer arrives off the receive thread",
               ok_cmd and threads_seen and all(n == "web-tools-worker" for n in threads_seen),
               str(threads_seen))
         check("the searched slash-command answer is delivered back in the DM",
-              ok_cmd and sent[0][0] == "meshtastic" and sent[0][1] is True
-              and sent[0][3] == "!00000013", str(sent[0]))
+              ok_cmd and answers()[0][0] == "meshtastic" and answers()[0][1] is True
+              and answers()[0][3] == "!00000013", str(answers()[0]))
         app._deliver_ai_reply = real_deliver
         # A caller with no message (MCP, dashboard) keeps the plain inline request.
         bodies.clear()
