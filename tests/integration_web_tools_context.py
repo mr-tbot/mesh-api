@@ -402,7 +402,7 @@ def main():
             live_state = dict(stale_state)
             live_state["phase"] = "queued"
             app._web_endpoint_busy[stolen_key] = live_state
-            stale_wrapper()                            # the old job finishes late
+            stale_wrapper()                            # the old job now gets its turn
             held_after = app._web_endpoint_busy.get(stolen_key)
             phase_after = (held_after or {}).get("phase")
             # What a lost slot would cost: a second search admitted for an endpoint
@@ -411,14 +411,77 @@ def main():
                                         "meshtastic", "!0000001d", lambda _t: None)
         app._start_web_worker_locked = real_launcher2
         park.set()
+        # Two invariants in one interleaving, and the first is the one that decides
+        # what the user sees: a job that has been dispossessed must not issue its
+        # search at all. It is not enough for the bookkeeping to survive a late
+        # wrapper, because the reply the wrapper sends lands after the apology the
+        # user was already given, and the model endpoint has paid for a query that
+        # was supposed to have been withdrawn.
+        check("a job that lost its endpoint slot never reaches the search backend",
+              drained_here and first is None and theft2 == [] and stale_state["phase"] == "queued",
+              f"first={first!r} ran={theft2} stale_phase={stale_state['phase']}")
         check("a stale job finishing late cannot release somebody else's slot",
               drained_here and first is None and stale_state is not None
               and live_state is not None and held_after is live_state
               and phase_after == "queued"
               and isinstance(third, str) and "already running" in third
-              and theft2 == ["stale ran"],
+              and theft2 == [],
               f"drained={drained_here} first={first!r} third={third!r} "
               f"held_is_live={held_after is live_state} phase={phase_after} theft={theft2}")
+
+        # The other half of the same window: a wrapper that is already in flight when
+        # the bookkeeping for its endpoint is handed to somebody new must not take
+        # that new slot away when it finishes. Reclaim is not the path that produces
+        # this any more (a running slot is left alone, and the transition into
+        # running happens under the pool lock), so the interleaving is built
+        # directly: start a real wrapper on a job that blocks until the slot has been
+        # swapped, then let it finish and look at who holds the endpoint.
+        swap_key = "http://127.0.0.1:7"
+        started = threading.Event()
+        unblock = threading.Event()
+
+        def blocking_job():
+            started.set()
+            unblock.wait(10)
+            return "answer after the swap"
+
+        drained_there = drain_web_pool()
+        park3 = threading.Event()
+
+        def parked_nonpolling_launcher(jobs_arg):
+            # Alive so admission accepts the job, and never polling so the entry is
+            # still on the queue when this check takes it by hand.
+            t = threading.Thread(target=lambda: park3.wait(10), name="web-tools-worker")
+            t.start()
+            return t
+
+        real_launcher3 = app._start_web_worker_locked
+        app._start_web_worker_locked = parked_nonpolling_launcher
+        app._web_worker = None
+        app._web_endpoint_busy.pop(swap_key, None)
+        try:
+            with redirect_stdout(io.StringIO()):
+                mine = app._submit_web_job(blocking_job, swap_key, "meshtastic", "!0000001e",
+                                           lambda _t: None)
+                running_wrapper = app._web_jobs.get()
+        finally:
+            app._start_web_worker_locked = real_launcher3
+            park3.set()
+        worker_thread = threading.Thread(target=running_wrapper, name="stale-wrapper")
+        worker_thread.start()
+        started.wait(5)
+        displaced_state = app._web_endpoint_busy.get(swap_key)
+        new_owner = {"cancel": False, "phase": "queued", "worker": None}
+        app._web_endpoint_busy[swap_key] = new_owner
+        unblock.set()
+        worker_thread.join(10)
+        held_now = app._web_endpoint_busy.get(swap_key)
+        app._web_endpoint_busy.pop(swap_key, None)
+        check("a wrapper in flight does not free a slot that now belongs to a newer job",
+              drained_there and mine is None and held_now is new_owner
+              and not worker_thread.is_alive(),
+              f"first={mine!r} held_is_new_owner={held_now is new_owner} "
+              f"displaced={displaced_state is not None}")
 
         # A running job whose worker is about to disappear still owns its slot. The
         # reclaim rule is for an entry nobody will ever reach, and the only signal

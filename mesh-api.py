@@ -2347,12 +2347,35 @@ def _submit_web_job(job, endpoint_key, network, sender_id, reply):
     # queue: both are entries nobody has run. Collapsing the two into a boolean
     # made the reclaim rule below free a slot that was legitimately held, so two
     # searches for one endpoint could run at once.
+    #
+    # The transition into "running" is taken under the same lock as that reclaim
+    # rule, which is what makes the two mutually exclusive. An arrival that frees a
+    # slot because its recorded worker is gone and a replacement consumer that is
+    # about to start the job it left behind are the same decision, and both of them
+    # make it in this critical section.
     state = {"cancel": False, "phase": "pending", "worker": None}
 
     def wrapper():
-        if state["cancel"]:
-            return
-        state["phase"] = "running"
+        with _web_pool_lock:
+            # The decision to run is taken here, inside the same lock that
+            # admission uses when it hands this endpoint to somebody else. A job
+            # can be withdrawn between leaving the queue and starting: the entry sat
+            # behind a worker that died, a replacement consumer took it, and a new
+            # arrival for the same endpoint found the recorded worker gone and
+            # reclaimed the slot. Checking the flag outside the critical section left
+            # a window between that check and marking the job running, and a job
+            # withdrawn inside the window still issued its search and still replied,
+            # after the apology already sent to the user. Under the lock the
+            # decision is final in both directions: either this job still owns the
+            # slot, in which case no arrival can take it away behind its back, or it
+            # was withdrawn and the search is never issued.
+            if state["cancel"] or _web_endpoint_busy.get(endpoint_key) is not state:
+                return
+            state["phase"] = "running"
+            # Record who is actually running it. The reclaim rule only ever looks
+            # at a "queued" entry, so this is for honesty rather than control flow:
+            # a slot that says running should name the thread that is running.
+            state["worker"] = threading.current_thread()
         try:
             reply(job())
         except Exception as e:
