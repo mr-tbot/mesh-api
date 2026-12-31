@@ -170,8 +170,87 @@ these top-level blocks (all configurable from the **⚙️ Config** editor and t
 - `webui` — dashboard and API access control: `host` (bind address), `auth` (optional login, API token, `protect_api`, `exempt_paths`), `redact_secrets`. See **WebUI access control** below.
 - `mcp` — the [MCP server](README.md#mcp-server-model-context-protocol) (disabled by default, bearer-token auth).
 - `firmware` — firmware/software update-checker settings.
+- `web_tools` — opt-in `web_search` tool calling for OpenAI-compatible endpoints (off by default). See **Web search tool calling** below.
 
 See the [CHANGELOG](CHANGELOG.md) entry for **v0.7.0 Beta** for details on each block.
+
+---
+
+## Web search tool calling
+
+`web_tools` lets the model ask for a web search instead of answering only from what
+it already knows. It is **off by default**, and nothing in the AI path changes until
+you turn it on.
+
+It needs the optional search package, which is not installed by default:
+
+```
+pip install "ddgs>=9.16.0"
+```
+
+Then in `config.json`:
+
+```json
+"web_tools": {
+  "enabled": true,
+  "backend": "duckduckgo",
+  "endpoints": []
+}
+```
+
+**What it covers.** Only routes that use the OpenAI-compatible chat/completions API:
+the `grok`, `openrouter`, `groq`, `deepseek`, `mistral` and `openai_compatible`
+providers, plus named endpoints in `ai_endpoints` that you list by name in
+`web_tools.endpoints`. LM Studio, OpenAI, Ollama, Claude, Gemini, Home Assistant and
+extension providers (Hermes, OpenClaw) are not touched. A named endpoint that is not
+listed keeps getting the plain one-shot request it always got.
+
+**Who gets it.** Direct messages only, unless you set `allow_channels` to `true`
+(Meshtastic channel 0 stays excluded, matching `ai_respond_on_longfast`). Calls with
+no known sender — the MCP `mesh_ai_query` tool, Telegram convenience commands, the
+WebUI — never get tools, because there is no identity to hold a search against.
+
+**Limits, and what they do and do not bound:**
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `max_tool_calls` | 2 | Search calls allowed across one request, not per round. |
+| `max_tool_rounds` | 2 | Follow-up model calls after a search. At most 3 model POSTs total. |
+| `max_results` | 5 | Search hits returned to the model. |
+| `max_snippet_chars` | 360 | Per-hit snippet length. |
+| `max_result_chars` | 3200 | Total search text added to one request. |
+| `deadline_seconds` | 30 | Whole-request deadline, including model calls and searches. |
+| `per_sender_per_minute` | 2 | Admissions per radio sender per minute. |
+| `global_per_minute` | 12 | Admissions across the installation per minute. |
+| `max_queue` | 3 | Waiting web requests before a sender is told the bot is busy. |
+| `backend` | `duckduckgo` | One named engine. `auto`/`all` are rejected: they would fan out to several engines at once. |
+| `region` | `us-en` | Search region passed to the engine. |
+
+Search answers are **not** retained: nothing is written to disk, and the search text
+is not replayed into later turns. Provider token usage is recorded per POST for
+logging only, not billed or capped — a searched request resends the conversation, so
+its input count is not the cost of the search itself.
+
+**What is still exposed.** Turn search on only where you accept these:
+
+- A searched page can contain text written to steer the model. Search results are
+  passed to the model as data, the tool budget is enforced in code rather than by
+  asking the model to behave, and the model gets no fetch, send or shell tool — but
+  a malicious page can still make the answer wrong or trick the model into
+  requesting a search that leaks part of the conversation to a search engine.
+- Searches leave your host: the query and your public egress address go to the search
+  engine, and the question and search text go to whichever model provider you use.
+- Every search is a request to an outside service. The rate limits above are the only
+  cost ceiling; there is no per-day spend cap.
+- Web-enabled requests are answered on a worker thread so the radio receive path
+  stays responsive, which means the answer can arrive seconds after the question, and
+  out of order with a later message from the same person.
+
+Web fetch (`web_fetch`) is deliberately **not** part of this. Fetching a model-chosen
+URL from a machine that also holds your configuration and talks to your radios needs
+an egress boundary (address validation, redirect revalidation, byte and time caps)
+that search does not, and the extraction library's dependency chain currently declares
+a GPL-incompatible license. Treat that as a separate feature with its own design.
 
 ---
 

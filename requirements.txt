@@ -13,3 +13,10 @@ meshcore==2.3.19
 # (firmware.allow_flashing=true). nRF52/UF2 + MeshCore use the web flasher and
 # do not need this. Uncomment to enable on-device flashing:
 # esptool>=4.7.0
+
+# Optional: web_search tool calling (web_tools.enabled=true in config.json).
+# Search only for now: trafilatura is deliberately NOT listed because its
+# dependency chain (htmldate -> dateparser -> regex) declares a GPL-incompatible
+# CNRI license, which blocks shipping it inside this GPL-3 image until the
+# maintainers clear it. Uncomment to enable web_search on your own install:
+# ddgs>=9.16.0

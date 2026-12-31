@@ -383,6 +383,34 @@ appears when both radios are present.
 
 ---
 
+## Web search tool calling
+
+MESH-API can let the AI ask for a **web search** before answering a direct message,
+through the standard tool-calling protocol. This is **off by default** and needs the
+optional search package (`pip install "ddgs>=9.16.0"`), because a search is an
+outbound request from the machine that runs your radios.
+
+- Only OpenAI-compatible endpoints participate: `grok`, `openrouter`, `groq`,
+  `deepseek`, `mistral`, `openai_compatible`, and named endpoints you list in
+  `web_tools.endpoints`. Named, custom, extension and Home Assistant routes keep their
+  existing one-shot request.
+- Direct messages only unless you set `allow_channels`; calls with no known sender
+  (MCP, Telegram convenience commands, the WebUI) never get tools.
+- Per-request budgets cap model calls (at most 3), search calls (2), search text
+  (3,200 characters) and total time (30 seconds); rate limits cap requests per sender
+  and per minute. Searched text is passed as data, is not stored, and is not replayed
+  into later turns.
+- Searched pages can still contain text meant to steer the model, and the query and
+  your egress address reach the search engine. Read the caveats before turning it on
+  for a public channel.
+
+**Search is not fetch.** Fetching a URL the model picked needs an egress boundary this
+release does not implement, so `web_fetch` is not included.
+See **[Web search tool calling](CONFIGURATION.md#web-search-tool-calling)** in
+`CONFIGURATION.md` for every setting and its default.
+
+---
+
 ## MCP Server (Model Context Protocol)
 
 v0.7.0 ships a built-in **MCP server** that exposes MESH-API's core functions

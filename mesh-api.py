@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timedelta, timezone  # Added timezone import
 import time
 import threading
+import queue
 import os
 import smtplib
 from email.mime.text import MIMEText
@@ -186,6 +187,14 @@ try:
     MESH_INTERFACE_AVAILABLE = True
 except ImportError:
     MESH_INTERFACE_AVAILABLE = False
+
+try:
+    from web_tools import WebTools, WebToolsConfig
+    WEB_TOOLS_AVAILABLE = True
+except ImportError:  # shipped as a root module; a missing file must not stop the bot
+    WebTools = None
+    WebToolsConfig = None
+    WEB_TOOLS_AVAILABLE = False
 
 log = logging.getLogger('werkzeug')
 log.disabled = True
@@ -536,6 +545,55 @@ MCP_CONFIG = config.get("mcp", {}) or {}
 MCP_ENABLED = bool(MCP_CONFIG.get("enabled", False))
 # v0.7.0: firmware & software update manager.
 FIRMWARE_CONFIG = config.get("firmware", {}) or {}
+# Web tools (opt-in): let the model call a web_search tool through the
+# OpenAI-compatible tool-calling protocol. Off by default; nothing in the AI
+# path changes until an operator turns this on. See web_tools.py and
+# CONFIGURATION.md for the limits and what they do (and do not) protect.
+WEB_TOOLS_CONFIG = config.get("web_tools", {}) if isinstance(config, dict) else {}
+if not isinstance(WEB_TOOLS_CONFIG, dict):
+    WEB_TOOLS_CONFIG = {}
+# Which built-in providers can use tools: only the ones that go through the
+# OpenAI-compatible chat/completions helper. Named endpoints are listed by name
+# in web_tools.endpoints instead.
+_WEB_TOOLS_PROVIDER_FAMILIES = (
+    "grok", "openrouter", "groq", "deepseek", "mistral", "openai_compatible",
+)
+_WEB_TOOLS_PROVIDER_ROUTES = {
+    "grok": lambda: ("https://api.x.ai/v1/chat/completions", GROK_API_KEY, GROK_MODEL, GROK_TIMEOUT),
+    "openrouter": lambda: ("https://openrouter.ai/api/v1/chat/completions", OPENROUTER_API_KEY,
+                           OPENROUTER_MODEL, OPENROUTER_TIMEOUT),
+    "groq": lambda: ("https://api.groq.com/openai/v1/chat/completions", GROQ_API_KEY, GROQ_MODEL,
+                     GROQ_TIMEOUT),
+    "deepseek": lambda: ("https://api.deepseek.com/v1/chat/completions", DEEPSEEK_API_KEY,
+                         DEEPSEEK_MODEL, DEEPSEEK_TIMEOUT),
+    "mistral": lambda: ("https://api.mistral.ai/v1/chat/completions", MISTRAL_API_KEY,
+                        MISTRAL_MODEL, MISTRAL_TIMEOUT),
+}
+# Keys the web_tools block understands beyond WebToolsConfig itself. Anything
+# else is a typo worth reporting rather than silently ignoring.
+_WEB_TOOLS_EXTRA_KEYS = ("enabled", "endpoints", "allow_dms", "allow_channels", "max_queue")
+# Bounds the operator cannot push past, whatever config.json says.
+_WEB_TOOLS_LIMITS = {"max_queue": (0, 32)}
+
+
+def _validate_web_tools_settings(cfg: dict):
+    """Warn about unknown or out-of-range keys in the non-WebToolsConfig settings."""
+    known = set(WebToolsConfig.__dataclass_fields__) if WEB_TOOLS_AVAILABLE else set()
+    for key, value in cfg.items():
+        if key.startswith("_") or key in known:
+            continue
+        if key not in _WEB_TOOLS_EXTRA_KEYS:
+            print(f"⚠️ Ignoring unknown web_tools setting '{key}'.")
+            continue
+        bounds = _WEB_TOOLS_LIMITS.get(key)
+        if bounds is not None:
+            try:
+                low, high = bounds
+                if not isinstance(value, int) or isinstance(value, bool) or not (low <= value <= high):
+                    print(f"⚠️ web_tools.{key} must be an integer between {low} and {high}; using default.")
+            except TypeError:
+                print(f"⚠️ web_tools.{key} must be an integer; using default.")
+
 
 # Safeguards and network behavior toggles
 # - ai_respond_on_longfast: if False (default), the bot will NOT reply on channel 0 (LongFast)
@@ -1500,77 +1558,129 @@ def send_to_gemini(user_message):
 # -----------------------------
 # Generic OpenAI-Compatible Helper
 # -----------------------------
-def _send_to_openai_compatible(user_message, provider_name, api_key, base_url, model, timeout):
-    """Shared helper for any provider with an OpenAI-compatible chat/completions API."""
+def _ai_request_payload(model, messages, base_url=""):
+    """Build the chat/completions request body.
+
+    Extracted so the web-tools loop and the plain sender cannot drift apart:
+    they must send the same body, and the loop is only allowed to add the tool
+    fields on top of it.
+    """
+    return {
+        "model": model,
+        "messages": messages,
+        "max_tokens": MAX_RESPONSE_LENGTH,
+    }
+
+
+def _ai_post(url, headers, payload, timeout, provider_name):
+    """One POST to a chat/completions endpoint. Returns (status, parsed body or None).
+
+    The web-tools loop needs the raw body because a tool call lives in
+    ``choices[0].message.tool_calls``, which the text-only path discards.
+    """
+    try:
+        r = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        try:
+            body = r.json()
+        except ValueError:
+            body = None
+        return r.status_code, body
+    except Exception as e:
+        print(f"⚠️ {provider_name} request failed: {e}")
+        return 0, None
+
+
+def _ai_text(body, provider_name):
+    """Pull the reply text out of a chat/completions body, as the sender always has."""
+    if not isinstance(body, dict):
+        return None
+    content = (
+        body.get("choices", [{}])[0]
+          .get("message", {})
+          .get("content", "🤖 [No response]")
+    )
+    content = sanitize_model_output(content)
+    return content[:MAX_RESPONSE_LENGTH]
+
+
+def _ai_base_url(base_url):
+    return base_url.rstrip("/") + "/chat/completions" if "/chat/completions" not in base_url else base_url
+
+
+def _ai_headers(api_key):
+    return {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+    }
+
+
+def _send_to_openai_compatible(user_message, provider_name, api_key, base_url, model, timeout,
+                               history=None):
+    """Shared helper for any provider with an OpenAI-compatible chat/completions API.
+
+    ``history`` is an optional list of ``{"role","content"}`` turns replayed by
+    conversation memory, inserted between the system instruction and the message
+    that just arrived. With no history the body is exactly what this helper has
+    always sent.
+    """
     dprint(f"send_to_{provider_name}: user_message='{user_message}'")
     info_print(f"[Info] Routing user message to {provider_name}...")
     if not api_key:
         print(f"⚠️ No {provider_name} API key provided.")
         return None
-    url = base_url.rstrip("/") + "/chat/completions" if "/chat/completions" not in base_url else base_url
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}",
-    }
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_message},
-        ],
-        "max_tokens": MAX_RESPONSE_LENGTH,
-    }
-    try:
-        r = requests.post(url, headers=headers, json=payload, timeout=timeout)
-        if r.status_code == 200:
-            jr = r.json()
-            dprint(f"{provider_name} raw => {jr}")
-            content = (
-                jr.get("choices", [{}])[0]
-                  .get("message", {})
-                  .get("content", "🤖 [No response]")
-            )
-            content = sanitize_model_output(content)
-            return content[:MAX_RESPONSE_LENGTH]
-        else:
-            print(f"⚠️ {provider_name} error: {r.status_code} => {r.text}")
-            return None
-    except Exception as e:
-        print(f"⚠️ {provider_name} request failed: {e}")
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if history:
+        messages.extend(
+            {"role": entry["role"], "content": entry["content"]}
+            for entry in history
+            if entry.get("role") in ("user", "assistant") and entry.get("content")
+        )
+    messages.append({"role": "user", "content": user_message})
+    payload = _ai_request_payload(model, messages, base_url)
+    status, body = _ai_post(_ai_base_url(base_url), _ai_headers(api_key), payload, timeout,
+                            provider_name)
+    if status != 200:
+        print(f"⚠️ {provider_name} error: {status} => {(body or {}) if isinstance(body, dict) else ''}")
         return None
+    dprint(f"{provider_name} raw => {body}")
+    return _ai_text(body, provider_name)
 
-def send_to_grok(user_message):
+def send_to_grok(user_message, history=None):
     return _send_to_openai_compatible(
         user_message, "Grok", GROK_API_KEY,
-        "https://api.x.ai/v1/chat/completions", GROK_MODEL, GROK_TIMEOUT)
+        "https://api.x.ai/v1/chat/completions", GROK_MODEL, GROK_TIMEOUT, history=history)
 
-def send_to_openrouter(user_message):
+def send_to_openrouter(user_message, history=None):
     return _send_to_openai_compatible(
         user_message, "OpenRouter", OPENROUTER_API_KEY,
-        "https://openrouter.ai/api/v1/chat/completions", OPENROUTER_MODEL, OPENROUTER_TIMEOUT)
+        "https://openrouter.ai/api/v1/chat/completions", OPENROUTER_MODEL, OPENROUTER_TIMEOUT,
+        history=history)
 
-def send_to_groq(user_message):
+def send_to_groq(user_message, history=None):
     return _send_to_openai_compatible(
         user_message, "Groq", GROQ_API_KEY,
-        "https://api.groq.com/openai/v1/chat/completions", GROQ_MODEL, GROQ_TIMEOUT)
+        "https://api.groq.com/openai/v1/chat/completions", GROQ_MODEL, GROQ_TIMEOUT,
+        history=history)
 
-def send_to_deepseek(user_message):
+def send_to_deepseek(user_message, history=None):
     return _send_to_openai_compatible(
         user_message, "DeepSeek", DEEPSEEK_API_KEY,
-        "https://api.deepseek.com/v1/chat/completions", DEEPSEEK_MODEL, DEEPSEEK_TIMEOUT)
+        "https://api.deepseek.com/v1/chat/completions", DEEPSEEK_MODEL, DEEPSEEK_TIMEOUT,
+        history=history)
 
-def send_to_mistral(user_message):
+def send_to_mistral(user_message, history=None):
     return _send_to_openai_compatible(
         user_message, "Mistral", MISTRAL_API_KEY,
-        "https://api.mistral.ai/v1/chat/completions", MISTRAL_MODEL, MISTRAL_TIMEOUT)
+        "https://api.mistral.ai/v1/chat/completions", MISTRAL_MODEL, MISTRAL_TIMEOUT,
+        history=history)
 
-def send_to_openai_compatible(user_message):
+def send_to_openai_compatible(user_message, history=None):
     if not OPENAI_COMPAT_URL:
         print("⚠️ No openai_compatible_url configured.")
         return None
     return _send_to_openai_compatible(
         user_message, "OpenAI-Compatible", OPENAI_COMPAT_API_KEY,
-        OPENAI_COMPAT_URL, OPENAI_COMPAT_MODEL, OPENAI_COMPAT_TIMEOUT)
+        OPENAI_COMPAT_URL, OPENAI_COMPAT_MODEL, OPENAI_COMPAT_TIMEOUT, history=history)
 
 def send_to_home_assistant(user_message):
     dprint(f"send_to_home_assistant: user_message='{user_message}'")
@@ -1603,7 +1713,7 @@ def send_to_home_assistant(user_message):
         print(f"⚠️ HA request failed: {e}")
         return None
 
-def send_to_named_endpoint(name, prompt):
+def send_to_named_endpoint(name, prompt, history=None):
     """Route a prompt to a user-defined named AI endpoint (see AI_ENDPOINTS).
 
     Named endpoints all speak the OpenAI-compatible chat/completions API, so a
@@ -1621,7 +1731,20 @@ def send_to_named_endpoint(name, prompt):
     api_key = ep.get("api_key", "")
     model = ep.get("model", "")
     timeout = int(ep.get("timeout", 60) or 60)
-    return _send_to_openai_compatible(prompt, f"endpoint:{name}", api_key, url, model, timeout)
+    return _send_to_openai_compatible(prompt, f"endpoint:{name}", api_key, url, model, timeout,
+                                      history=history)
+
+
+def _named_endpoint_route(name):
+    """Resolved (base_url, api_key, model, timeout) for a named endpoint, or None."""
+    ep = AI_ENDPOINTS.get(name) if isinstance(AI_ENDPOINTS, dict) else None
+    if not isinstance(ep, dict):
+        return None
+    ep_type = (ep.get("type") or "openai_compatible").lower()
+    url = (ep.get("url") or "").strip() or AI_ENDPOINT_TYPE_URLS.get(ep_type, "")
+    if not url:
+        return None
+    return url, ep.get("api_key", ""), ep.get("model", ""), int(ep.get("timeout", 60) or 60)
 
 
 def _endpoint_models_url(ep):
@@ -1726,12 +1849,315 @@ def _ext_ai_response(ext, prompt, sender_id=None):
     return fn(prompt)
 
 
-def get_ai_response(prompt, provider=None, endpoint=None, sender_id=None):
+# -----------------------------
+# Web tools (web_search tool calling)
+# -----------------------------
+# Two separate switches keep the blast radius small:
+#   web_tools.enabled            — the operator opts this installation in
+#   allow_tools on one call      — the caller opts that one request in
+# So an enabled installation still answers every existing caller (MCP, Telegram,
+# MeshCore, channel agents) with the plain one-shot request until a caller
+# explicitly asks for tools.
+web_tools = None
+WEB_TOOLS_STATUS = "disabled"
+_web_jobs = None
+_web_worker_started = False
+_web_pool_lock = threading.Lock()
+_web_endpoint_busy = set()
+
+
+class _WebToolsCtx:
+    """Per-request routing facts the tool gate needs but get_ai_response lacks.
+
+    A slash command handler returns a string, so a web-enabled DM has to be
+    answered from a worker thread instead; pending_reply carries that handoff
+    back to parse_incoming_text.
+    """
+    def __init__(self):
+        self.routing = {}
+        self.pending_reply = None
+
+
+_request_ctx = threading.local()
+
+
+def _ctx():
+    ctx = getattr(_request_ctx, "routing_ctx", None)
+    if ctx is None:
+        ctx = _WebToolsCtx()
+        _request_ctx.routing_ctx = ctx
+    return ctx
+
+
+def _deliver_ai_reply(text, network, sender_id, is_direct, channel_idx,
+                      reply_to_ts=None, reply_target=None):
+    """Send one AI answer the same way route_and_respond would, from any thread."""
+    if not text:
+        return
+    try:
+        if network == "meshtastic":
+            info_print("[Info] Wait 10s before responding to reduce collisions.")
+            time.sleep(10)
+        ai_out = add_ai_prefix(text)
+        log_message(AI_NODE_NAME, ai_out, reply_to=reply_to_ts, network=network)
+        if (network == "meshtastic" and ENABLE_DISCORD and DISCORD_SEND_AI
+                and DISCORD_INBOUND_CHANNEL_INDEX is not None
+                and channel_idx == DISCORD_INBOUND_CHANNEL_INDEX):
+            send_discord_message(f"🤖 **{AI_NODE_NAME}**: {ai_out}")
+        if extension_loader:
+            try:
+                extension_loader.broadcast_message(ai_out, {
+                    "is_ai_response": True,
+                    "channel_idx": channel_idx,
+                    "sender_id": sender_id,
+                    "is_direct": is_direct,
+                    "network": network,
+                })
+            except Exception as e:
+                dprint(f"Extension send_message error: {e}")
+        dispatch_response(network, ai_out, is_direct, sender_id, channel_idx, reply_target)
+    except Exception as e:
+        print(f"⚠️ Web tools reply failed: {e}")
+
+
+def _setup_web_tools():
+    """Build the WebTools object from config. Safe to call after the globals exist."""
+    global web_tools, WEB_TOOLS_STATUS
+    cfg = WEB_TOOLS_CONFIG if isinstance(WEB_TOOLS_CONFIG, dict) else {}
+    if not bool(cfg.get("enabled", False)):
+        web_tools = None
+        WEB_TOOLS_STATUS = "disabled"
+        return None
+    if not WEB_TOOLS_AVAILABLE:
+        WEB_TOOLS_STATUS = "missing dependency"
+        print("⚠️ web_tools.enabled is true but web_tools.py is not importable.")
+        return None
+    try:
+        import ddgs  # noqa: F401  (checked once, loudly, instead of failing per message)
+    except ImportError:
+        WEB_TOOLS_STATUS = "missing dependency"
+        print("⚠️ web_tools.enabled is true but the ddgs package is not installed. "
+              "Install it (see requirements.txt) or set web_tools.enabled to false.")
+        return None
+    try:
+        kwargs = {k: v for k, v in cfg.items() if k in WebToolsConfig.__dataclass_fields__}
+        kwargs["enabled"] = True
+        web_tools = WebTools(WebToolsConfig(**kwargs))
+    except (TypeError, ValueError) as e:
+        WEB_TOOLS_STATUS = "invalid config"
+        print(f"⚠️ Ignoring web_tools config: {e}")
+        return None
+    WEB_TOOLS_STATUS = "ready"
+    info_print(f"[Info] Web tools enabled: search only, backend {web_tools.config.backend}, "
+               f"{web_tools.config.max_tool_calls} calls per request.")
+    return web_tools
+
+
+if WEB_TOOLS_CONFIG:
+    _validate_web_tools_settings(WEB_TOOLS_CONFIG)
+# Built at import time, before any radio connects, so an unusable config is
+# reported once at startup instead of on the first DM that needs it.
+_setup_web_tools()
+
+
+def _web_tools_endpoint_supports(endpoint, provider, allow_tools):
+    """Return (base_url, api_key, model, timeout) when this route can do tool calls.
+
+    Only routes that go through the OpenAI-compatible chat/completions helper are
+    eligible; Ollama, Claude, Gemini and extension providers are left exactly as
+    they are. An endpoint must also be named in web_tools.endpoints (or be the
+    globally selected provider) so enabling web search cannot silently re-point
+    traffic at a different backend.
+    """
+    if not allow_tools or web_tools is None or not web_tools.config.enabled:
+        return None
+    if not _web_tools_scope_allows():
+        return None
+    cfg = WEB_TOOLS_CONFIG if isinstance(WEB_TOOLS_CONFIG, dict) else {}
+    named = cfg.get("endpoints", [])
+    named = [str(x).strip().lower() for x in named] if isinstance(named, list) else []
+    if endpoint:
+        ep = AI_ENDPOINTS.get(endpoint) if isinstance(AI_ENDPOINTS, dict) else None
+        if not isinstance(ep, dict):
+            return None
+        if str(ep.get("type") or "openai_compatible").lower() not in ("openai_compatible", "hermes"):
+            return None
+        if (endpoint or "").lower() not in named:
+            return None
+        return _named_endpoint_route(endpoint)
+    prov = (provider or AI_PROVIDER or "").lower()
+    if prov not in _WEB_TOOLS_PROVIDER_FAMILIES:
+        return None
+    if named:
+        return None  # an endpoint list means: only those named endpoints
+    if prov == "openai_compatible":
+        if not OPENAI_COMPAT_URL:
+            return None
+        return (OPENAI_COMPAT_URL, OPENAI_COMPAT_API_KEY, OPENAI_COMPAT_MODEL, OPENAI_COMPAT_TIMEOUT)
+    return _WEB_TOOLS_PROVIDER_ROUTES[prov]() if prov in _WEB_TOOLS_PROVIDER_ROUTES else None
+
+
+def _web_tools_scope_allows():
+    """Web search answers DMs by default; channels are a separate opt-in.
+
+    A channel reply is heard by everyone on it, so a search a single user asked
+    for should not be turned on by an unrelated operator default. Channel 0
+    (LongFast) stays out even when channels are enabled, matching the existing
+    AI_RESPOND_ON_LONGFAST gate. A caller with no routing context at all (MCP,
+    Telegram, WebUI) gets no tools, which is also the safe answer.
+    """
+    routing = _ctx().routing
+    sender = routing.get("sender_id")
+    if not routing or not isinstance(sender, str) or not sender or sender == "Unknown":
+        return False
+    if routing.get("is_direct") or "is_direct" not in routing:
+        # No routing context (the AI command reached the model before the gate,
+        # or a caller set up its own) still means a recognised sender, and DM is
+        # the only scope where an unknown context can be treated as private.
+        return bool(WEB_TOOLS_CONFIG.get("allow_dms", True))
+    if not bool(WEB_TOOLS_CONFIG.get("allow_channels", False)):
+        return False
+    return routing.get("channel_idx") != 0
+
+
+def _complete_with_web_tools(prompt, route, provider_label, timeout,
+                             allow_tools, network, sender_id, usage_out=None):
+    """Send this request through web_tools.complete().
+
+    web_tools.complete() passes a no-tools payload straight to post(), so with
+    tools not requested this is the same single POST, the same parsing and the
+    same text-or-None contract as the plain sender.
+    """
+    base_url, api_key, model, route_timeout = route
+    eff_timeout = timeout if timeout else route_timeout
+    payload = _ai_request_payload(model, [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": prompt},
+    ])
+    url, headers = _ai_base_url(base_url), _ai_headers(api_key)
+
+    def post(_payload, *, timeout=None):
+        # complete() passes a per-call timeout that never exceeds the request
+        # timeout, so the plain POST keeps the endpoint's own limit.
+        return _ai_post(url, headers, _payload, eff_timeout, provider_label)
+
+    return web_tools.complete(payload, post, timeout=eff_timeout,
+                              allow_tools=allow_tools, network=network,
+                              sender_id=sender_id, usage=usage_out)
+
+
+def _ensure_web_worker():
+    global _web_worker_started
+    if _web_jobs is None:
+        return
+    with _web_pool_lock:
+        if _web_worker_started:
+            return
+        _web_worker_started = True
+    threading.Thread(target=_web_worker_loop, name="web-tools-worker", daemon=True).start()
+
+
+def _web_worker_loop():
+    while True:
+        job = _web_jobs.get()
+        try:
+            job()
+        except Exception as e:
+            print(f"⚠️ Web tools job failed: {e}")
+
+
+def _submit_web_job(job, endpoint_key, network, sender_id, reply):
+    """Queue a web-enabled request, then answer on a worker, not on radio ingress.
+
+    A search round can take a couple of model calls plus a search; the Meshtastic
+    receive callback runs inline, so blocking it there stalls all inbound
+    messages. One in-flight job per endpoint and a bounded queue keep the cost
+    visible instead of letting a flood of DMs fan out.
+    """
+    global _web_jobs, _web_worker_started
+    if _web_jobs is None:
+        cfg = WEB_TOOLS_CONFIG if isinstance(WEB_TOOLS_CONFIG, dict) else {}
+        try:
+            maxsize = max(0, min(int(cfg.get("max_queue", 3)), 32))
+        except (TypeError, ValueError):
+            maxsize = 3
+        _web_jobs = queue.Queue(maxsize=maxsize)
+    _ensure_web_worker()
+    with _web_pool_lock:
+        if endpoint_key in _web_endpoint_busy:
+            return "Web search is already running for this endpoint; try again in a moment."
+        if _web_jobs.full():
+            return "Web search is busy right now; try again in a moment."
+        _web_endpoint_busy.add(endpoint_key)
+
+    def wrapper():
+        try:
+            reply(job())
+        except Exception as e:
+            print(f"⚠️ Web tools request failed: {e}")
+        finally:
+            with _web_pool_lock:
+                _web_endpoint_busy.discard(endpoint_key)
+
+    try:
+        _web_jobs.put(wrapper)
+    except queue.Full:  # queue filled between the check and the put
+        with _web_pool_lock:
+            _web_endpoint_busy.discard(endpoint_key)
+        return "Web search is busy right now; try again in a moment."
+    return None
+
+
+# get_ai_response returns this when it has queued the answer itself (see
+# _submit_web_job): the caller must not try to reply again.
+WEB_TOOLS_ASYNC = object()
+
+
+def _ai_for_message(prompt, sender_id, network, allow_tools=False):
+    """Answer a chat message from a radio user.
+
+    Unlike the other get_ai_response callers this one knows the asking node, so
+    it is the only place web_search is offered by default, and the only one that
+    has to leave the receive thread: a searched answer can take two model calls
+    plus a search, and the Meshtastic pubsub callback runs inline.
+    """
+    if not allow_tools:
+        return get_ai_response(prompt, sender_id=sender_id, network=network)
+    route = _web_tools_endpoint_supports(None, None, True)
+    if route is None:
+        return get_ai_response(prompt, sender_id=sender_id, network=network)
+    routing = _ctx().routing
+
+    def job():
+        return _complete_with_web_tools(prompt, route, (AI_PROVIDER or "ai"), None,
+                                        True, network, sender_id)
+
+    def reply(text):
+        _deliver_ai_reply(text or "🤖 [No AI response]", network, sender_id,
+                          routing.get("is_direct"), routing.get("channel_idx"),
+                          routing.get("reply_to_ts"), routing.get("reply_target"))
+
+    busy = _submit_web_job(job, route[0], network, sender_id, reply)
+    if busy:
+        return busy
+    return WEB_TOOLS_ASYNC
+
+
+def get_ai_response(prompt, provider=None, endpoint=None, sender_id=None,
+                    allow_tools=False, network=None, timeout=None):
     """Get an AI response. ``provider`` overrides the global AI_PROVIDER so a
     channel agent can pin a specific provider (e.g. hermes) per channel.
     ``endpoint`` routes to a user-defined named AI endpoint instead (v0.7.3.1).
     ``sender_id`` (the asking mesh node, when known) lets a stateful provider
-    such as Home Assistant keep one conversation per sender (#61)."""
+    such as Home Assistant keep one conversation per sender (#61).
+    ``allow_tools`` opts this one request in to web_search tool calling; it only
+    takes effect when the operator has also turned on web_tools.enabled and the
+    resolved endpoint is listed as eligible (see web_tools.endpoints)."""
+    route = _web_tools_endpoint_supports(endpoint, provider, allow_tools)
+    if route is not None and allow_tools:
+        return _complete_with_web_tools(prompt, route,
+                                        endpoint or (provider or AI_PROVIDER or "ai"),
+                                        timeout, True, network, sender_id)
     if endpoint:
         return send_to_named_endpoint(endpoint, prompt)
     prov = (provider or AI_PROVIDER or "").lower()
@@ -2020,7 +2446,9 @@ def handle_command(cmd, full_text, sender_id):
       if not pin_is_valid(user_prompt):
         return "Security code missing or invalid. Use 'PIN=XXXX'"
       user_prompt = strip_pin(user_prompt)
-    ai_answer = get_ai_response(user_prompt, sender_id=sender_id)
+    ai_answer = get_ai_response(user_prompt, sender_id=sender_id,
+                                network=_ctx().routing.get("network") or "meshtastic",
+                                allow_tools=True)
     return ai_answer if ai_answer else "🤖 [No AI response]"
   elif cmd == WHEREAMI_COMMAND:
     lat, lon, tstamp = get_node_location(sender_id)
@@ -2159,6 +2587,12 @@ def get_available_commands_text():
 def parse_incoming_text(text, sender_id, is_direct, channel_idx, network="meshtastic"):
   dprint(f"parse_incoming_text => text='{text}' is_direct={is_direct} channel={channel_idx}")
   info_print(f"[Info] Received from node {sender_id} (direct={is_direct}, ch={channel_idx}) => '{text}'")
+  # Routing facts for this message, read by the web-tools gate further down the
+  # call chain. Fresh per message, and this thread is the only one handling it.
+  ctx = _ctx()
+  ctx.routing = {"is_direct": is_direct, "channel_idx": channel_idx, "network": network,
+                 "sender_id": sender_id}
+  ctx.pending_reply = None
   text = text.strip()
   if not text:
     return None
@@ -2194,7 +2628,8 @@ def parse_incoming_text(text, sender_id, is_direct, channel_idx, network="meshta
     dprint("AI_RESPOND_ON_LONGFAST=False; not emitting AI reply on LongFast (ch 0).")
     return None
   if is_direct:
-    return get_ai_response(text, sender_id=sender_id)
+    return _ai_for_message(text, sender_id, network,
+                           allow_tools=bool(WEB_TOOLS_CONFIG.get("enabled", False)))
   if has_agent:
     return route_channel_agent(text, channel_idx, sender_id)
   return None
@@ -2355,6 +2790,9 @@ def route_and_respond(network, sender_id, sender_name, text, is_direct, channel_
         if sender_id in AI_NODE_IDS:
             return
         resp = parse_incoming_text(text, sender_id, is_direct, channel_idx, network=network)
+        if resp is WEB_TOOLS_ASYNC:
+            # A web-search answer was queued on the worker; it replies on its own.
+            return
         if not resp:
             return
         if network == "meshtastic":
