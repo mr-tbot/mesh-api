@@ -358,8 +358,11 @@ and the accepted shapes are narrow:
   message on the current thread.
 
 Two honest limits. MeshCore's radio truncates a contact's pubkey to eight hex characters for
-its node id, so two contacts sharing that prefix would share one conversation — vanishingly
-unlikely for real keys, but not cryptographically guaranteed. And a scope is not partitioned
+its node id, so two contacts whose keys share that prefix would share one conversation: the
+store cannot separate what the radio has already merged, and the behaviour is pinned by a test
+and disclosed here rather than quietly trusted. And a scope is not partitioned by backend: if a
+channel agent pins a different provider from the global one, the same conversation scope can be
+replayed to either provider. And a scope is not partitioned
 by backend: if a channel agent pins a different provider from the global one, the same
 conversation scope can be replayed to either provider.
 
@@ -369,12 +372,12 @@ message context (an extension, the MCP `mesh_ai_query` tool, a named endpoint us
 channel agent) gets no memory.
 
 **Providers covered.** Only routes whose request is assembled by the shared OpenAI-compatible
-builder: `ai_provider` values `openai_compatible`, `openrouter`, `groq`, `deepseek`,
-`mistral` and `grok`, plus named endpoints of type `openai_compatible` or `hermes`, which use
-the same builder. Selecting `ai_provider: "openai"` does **not** get memory: that route uses
-its own sender and payload, including its reasoning-model controls, and this change leaves it
-alone. `lmstudio`, `ollama`, `claude`, `gemini` and named endpoints of other types are also
-one-shot. `home_assistant` is
+builder: the `ai_provider` values `openai_compatible`, `openrouter`, `groq`, `deepseek`,
+`mistral` and `grok`, **and every named endpoint**, because `send_to_named_endpoint()` drives
+all of them through that same builder regardless of the endpoint's `type` (the type only picks a
+default URL). Selecting `ai_provider: "openai"` does **not** get memory: that route uses its own
+sender and payload, including its reasoning-model controls, and this change leaves it alone. The
+built-in `lmstudio`, `ollama`, `claude` and `gemini` senders are also one-shot. `home_assistant` is
 excluded on purpose, because that integration already keeps per-sender continuity through
 Home Assistant's own `conversation_id` (GitHub [#61](https://github.com/mr-tbot/mesh-api/issues/61),
 [#67](https://github.com/mr-tbot/mesh-api/pull/67)) and storing it twice risks mixing

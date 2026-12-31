@@ -474,6 +474,69 @@ class TestUsageAndConfig(unittest.TestCase):
         self.assertEqual(mem.cfg["max_context_tokens"], 1200)
 
 
+class TestRadioIdentitiesFromTheRealConstructor(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="meshapi-mem-")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    """Identity checks built from meshcore_core's own id builder, not hand-written ids.
+
+    The first version of these checks only tried slugs of the wrong length, which
+    is exactly why an eight-character display name slipped through review.
+    """
+
+    def _sender_id(self, prefix, name):
+        from meshcore_core import MeshCoreManager
+        return MeshCoreManager._sender_id(object(), prefix, name)
+
+    def test_two_contacts_sharing_eight_chars_share_a_conversation(self):
+        # Known, documented limit: the radio truncates the pubkey to eight
+        # characters, so these two contacts are the same principal as far as the
+        # radio can tell. The store cannot do better than the id it is given, so
+        # the behaviour is pinned here and disclosed in CONFIGURATION.md rather
+        # than silently trusted.
+        alice = self._sender_id("deadbeef01234567", "Alice")
+        bob = self._sender_id("deadbeef89abcdef", "Bob")
+        self.assertEqual(alice, bob)
+        key = principal_key("meshcore", alice, True)
+        self.assertEqual(key, "mc|!mc-deadbeef|dm")
+
+    def test_eight_char_channel_name_is_never_a_principal(self):
+        slug = self._sender_id("", "deadbeef")
+        self.assertEqual(slug, "!mc-deadbeef")
+        cfg = {"include_channels": True}
+        self.assertIsNone(principal_key("meshcore", slug, False, 1, cfg, verified=False))
+        self.assertIsNone(principal_key("meshcore", slug, False, 1, cfg, verified=False))
+
+    def test_forget_cannot_wipe_a_different_scope_sharing_an_id(self):
+        # The radio hands a DM principal and a channel name the same string; the
+        # store keeps them in different scopes and a DM forget must not reach
+        # across, which the old substring match did.
+        mem = ConversationMemory(mem_cfg(self.tmp))
+        mem.record_turn("mc|!mc-deadbeef|dm", "my bank pin is 1234", "ok")
+        mem.record_turn("mc|!mc-deadbeef|ch1", "channel chatter", "ok")
+        self.assertEqual(mem.forget_sender("meshcore", "!mc-deadbeef"), 1)
+        self.assertEqual(mem.messages_for("mc|!mc-deadbeef|ch1", "x")[0]["content"],
+                         "channel chatter")
+        self.assertEqual(mem.messages_for("mc|!mc-deadbeef|dm", "x"), [])
+
+    def test_forget_does_not_leave_usage_for_a_forgotten_conversation(self):
+        mem = ConversationMemory(mem_cfg(self.tmp))
+        key = f"mt|{MT}|dm"
+        mem.record_turn(key, "q", "a")
+        gen = mem.generation(key)
+        mem.forget(key)
+        mem.record_usage(key, {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+                         expect_gen=gen)
+        self.assertEqual(mem.stats()["last_usage"], {})
+        mem.flush(force=True)
+        reloaded = ConversationMemory(mem_cfg(self.tmp))
+        self.assertEqual(reloaded.stats()["last_usage"], {})
+
+
 class TestIsolationAndConcurrency(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -705,11 +705,18 @@ class ConversationMemory:
                 "last_usage": dict(self._usage),
             }
 
-    def record_usage(self, key, usage):
-        """Store provider-reported usage as telemetry, not as a budget."""
+    def record_usage(self, key, usage, expect_gen=None):
+        """Store provider-reported usage as telemetry, not as a budget.
+
+        ``expect_gen`` matters here as much as it does for turns: an in-flight
+        request finishing after /forget would otherwise re-create a telemetry
+        row for a conversation the user just deleted.
+        """
         if not key or not usage:
             return
         with self._lock:
+            if expect_gen is not None and self._gen.get(key, 0) != expect_gen:
+                return
             self._usage[key] = {
                 "prompt_tokens": int(usage.get("prompt_tokens") or 0),
                 "completion_tokens": int(usage.get("completion_tokens") or 0),

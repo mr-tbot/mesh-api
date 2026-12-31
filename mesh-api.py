@@ -796,12 +796,12 @@ def _memory_supports(provider_name, endpoint_name=None):
     conversation scope can be replayed to either one. CONFIGURATION.md says so.
     """
     if endpoint_name:
-        ep = AI_ENDPOINTS.get(endpoint_name) if isinstance(AI_ENDPOINTS, dict) else None
-        ep_type = str((ep or {}).get("type") or "openai_compatible").lower()
-        ok = ep_type in ("openai", "openai_compatible", "hermes")
-        if not ok:
-            _memory_unsupported_notice(f"endpoint:{endpoint_name} (type {ep_type})")
-        return ok
+        # Every named endpoint is driven through the same chat/completions
+        # builder by send_to_named_endpoint(); its "type" only selects a default
+        # URL, so it does not change whether a messages array is possible.
+        # Support therefore follows the code path, not the label. A name that is
+        # not configured is refused by the sender itself.
+        return isinstance(AI_ENDPOINTS, dict) and endpoint_name in AI_ENDPOINTS
     prov = (provider_name or AI_PROVIDER or "").lower()
     if prov in _MEMORY_SUPPORTED_PROVIDERS:
         return True
@@ -838,14 +838,14 @@ def _memory_history(mem_key, prompt, endpoint_name=None):
         return []
 
 
-def _memory_note(mem_key, provider_label):
+def _memory_note(mem_key, provider_label, expect_gen=None):
     """Sink handed to the request builder so reported usage is kept as telemetry."""
     if not mem_key or not conversation_memory:
         return None
 
     def _note(usage):
         try:
-            conversation_memory.record_usage(mem_key, usage)
+            conversation_memory.record_usage(mem_key, usage, expect_gen=expect_gen)
         except Exception as e:
             print(f"⚠️ conversation memory usage failed: {e}")
 
@@ -1281,6 +1281,14 @@ def restart_service():
   except Exception as e:
     return jsonify({"message": str(e)}), 500
 
+# Guards the in-memory archive list and its file. The radio receive path is not
+# the only writer any more: a delayed AI reply can be delivered from a worker
+# thread while a new inbound message is being logged. An unsynchronised
+# list.append plus a whole-file rewrite can interleave and leave
+# messages_archive.json unreadable ("Extra data"), which loses the archive.
+_archive_lock = threading.Lock()
+
+
 def load_archive():
     global messages
     if os.path.exists(ARCHIVE_FILE):
@@ -1296,9 +1304,10 @@ def load_archive():
         print("No archive found; starting fresh.")
 
 def save_archive():
+    # Written through a temporary file and replaced, under the archive lock, so
+    # a reader (the dashboard, the backup ZIP) never sees a half-written file.
     try:
-        with open(ARCHIVE_FILE, "w", encoding="utf-8") as f:
-            json.dump(messages, f, ensure_ascii=False, indent=2)
+        _atomic_write_json(ARCHIVE_FILE, messages)
     except Exception as e:
         print(f"⚠️ Could not save archive to {ARCHIVE_FILE}: {e}")
 
@@ -1357,15 +1366,21 @@ def log_message(node_id, text, is_emergency=False, reply_to=None, direct=False, 
         "channel_idx": channel_idx,
         "network": network,
     }
-    messages.append(entry)
-    if len(messages) > 100:
-        messages.pop(0)
+    with _archive_lock:
+        messages.append(entry)
+        if len(messages) > 100:
+            messages.pop(0)
+        snapshot = list(messages)
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as logf:
             logf.write(f"{timestamp} | {display_id} | EMERGENCY={is_emergency} | {text}\n")
     except Exception as e:
         print(f"⚠️ Could not write to {LOG_FILE}: {e}")
-    save_archive()
+    try:
+        with _archive_lock:
+            _atomic_write_json(ARCHIVE_FILE, snapshot)
+    except Exception as e:
+        print(f"⚠️ Could not save archive to {ARCHIVE_FILE}: {e}")
     return entry
 
 def split_message(text):
@@ -2001,7 +2016,7 @@ def get_ai_response(prompt, provider=None, endpoint=None, sender_id=None):
     supports_memory = bool(mem_key) and _memory_supports(provider, endpoint)
     mem_gen = conversation_memory.generation(mem_key) if supports_memory else None
     history = _memory_history(mem_key, prompt, endpoint) if supports_memory else []
-    note = _memory_note(mem_key, provider or endpoint) if supports_memory else None
+    note = _memory_note(mem_key, provider or endpoint, mem_gen) if supports_memory else None
     answer = None
     if endpoint:
         answer = send_to_named_endpoint(endpoint, prompt, history=history, usage_note=note)
