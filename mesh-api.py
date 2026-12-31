@@ -580,11 +580,27 @@ _WEB_TOOLS_EXTRA_KEYS = ("enabled", "endpoints", "allow_dms", "allow_channels", 
 _WEB_TOOLS_BOOL_KEYS = ("enabled", "allow_dms", "allow_channels")
 _WEB_TOOLS_BOOL_DEFAULTS = {"enabled": False, "allow_dms": True, "allow_channels": False}
 # Bounds the operator cannot push past, whatever config.json says.
-# max_queue: the documented range is 1..32. A 0 is accepted and clamped up to 1
-# by _web_queue_maxsize rather than rejected, because a zero-depth queue would
+# max_queue: the documented range is 1..32. Values outside it are clamped rather
+# than rejected, and a 0 is clamped up to 1, because a zero-depth queue would
 # silently disable the feature while leaving it switched on.
 _WEB_TOOLS_LIMITS = {"max_queue": (1, 32)}
 _WEB_TOOLS_LIMIT_DEFAULTS = {"max_queue": 3}
+
+
+def _effective_int_setting(cfg, key):
+    """The number this key will actually produce, computed the way it is read.
+
+    Validation and reading must share one coercion. When they drift, a startup
+    warning names a number the running bot is not using, and an operator who
+    reads it and moves on has been told something false on purpose.
+    """
+    low, high = _WEB_TOOLS_LIMITS[key]
+    fallback = _WEB_TOOLS_LIMIT_DEFAULTS.get(key, low)
+    try:
+        value = int(cfg.get(key, fallback))
+    except (TypeError, ValueError):
+        return fallback
+    return max(low, min(value, high))
 
 
 def _validate_web_tools_settings(cfg: dict):
@@ -609,16 +625,16 @@ def _validate_web_tools_settings(cfg: dict):
         bounds = _WEB_TOOLS_LIMITS.get(key)
         if bounds is not None:
             low, high = bounds
-            fallback = _WEB_TOOLS_LIMIT_DEFAULTS.get(key, low)
             if (not isinstance(value, int) or isinstance(value, bool)
                     or value < low or value > high):
-                # Say which number is actually going to be used. Promising the
-                # "default" while the reader coerces something else is how a
-                # warning line stops being trustworthy.
+                # Name the number the bot will really run with, which for a
+                # written 0 is the floor rather than the default, and for an
+                # out-of-range size is the nearest bound.
+                effective = _effective_int_setting(cfg, key)
+                extra = (" A depth of 0 would hold no job at all, so the floor is "
+                         "used instead." if key == "max_queue" and value == 0 else "")
                 print(f"⚠️ web_tools.{key} must be a whole number between {low} and "
-                      f"{high}; using {fallback}.")
-            elif value == 0:
-                print(f"⚠️ web_tools.{key} of 0 would disable the feature; using 1.")
+                      f"{high}; using {effective}.{extra}")
 
 
 # Safeguards and network behavior toggles
@@ -1938,11 +1954,10 @@ web_tools = None
 WEB_TOOLS_STATUS = "disabled"
 _web_jobs = None
 _web_worker = None
-_web_worker_started = False
 _web_pool_lock = threading.Lock()
 # endpoint key -> the state dict of the job holding that slot. A dict rather than
-# a set so a stale slot can be recognised: state["started"] stays False for a job
-# that no live worker will ever reach.
+# a set so a stale slot can be recognised: state["phase"] is still "queued" and
+# state["worker"] is dead for a job that no live worker will ever reach.
 _web_endpoint_busy = {}
 
 
@@ -2191,11 +2206,7 @@ def _web_queue_maxsize():
     "busy"; the clamp floor is one queued job plus the one in flight.
     """
     cfg = WEB_TOOLS_CONFIG if isinstance(WEB_TOOLS_CONFIG, dict) else {}
-    try:
-        value = int(cfg.get("max_queue", 3))
-    except (TypeError, ValueError):
-        value = 3
-    return max(1, min(value, 32))
+    return _effective_int_setting(cfg, "max_queue")
 
 
 def _web_queue():
@@ -2222,34 +2233,32 @@ def _start_web_worker_locked(jobs):
     only for the spawn, and the queue is handed to the new thread as an argument
     so it never needs the lock to begin working.
     """
-    global _web_worker, _web_worker_started
+    global _web_worker
     worker = _web_worker
     if worker is not None and worker.is_alive():
-        _web_worker_started = True
         return worker
-    _web_worker_started = False
     candidate = threading.Thread(target=_web_worker_loop, args=(jobs,),
                                  name="web-tools-worker", daemon=True)
     try:
         candidate.start()
     except (RuntimeError, OSError) as e:
         print(f"⚠️ Could not start the web search worker: {e}")
-        _web_worker_started = False
         if _web_worker is not None and _web_worker.is_alive():
             return _web_worker
         return None
     _web_worker = candidate
-    _web_worker_started = True
     return candidate
 
 
 def _ensure_web_worker():
     """Return the live worker thread, starting one when needed.
 
-    The start flag is only set once a thread has actually started, so a failed
-    start (a thread limit on a small box) leaves the next request able to try
-    again instead of stranding a queued job forever. A worker that died is
-    replaced, so one bad reply cannot silence the feature.
+    Admission normally goes through _submit_web_job, which owns the endpoint slot
+    as well as the worker. This is the worker half on its own: it exists so a
+    caller that only needs a consumer (and the tests that pin single-worker
+    behaviour under concurrent admission) can ask for one without taking a slot.
+    A failed start (a thread limit on a small box) leaves the next call able to
+    try again, and a worker that died is replaced.
 
     Returns the thread that is now live, or None when no worker is available.
     Callers must not accept work when they get None.
@@ -2296,9 +2305,10 @@ def _submit_web_job(job, endpoint_key, network, sender_id, reply):
     Admission is one critical section: the endpoint busy check, the worker spawn
     and the enqueue all happen under the same lock, so a job is never accepted
     unless a live worker exists to run it, and two arrivals cannot both take the
-    one in-flight slot. The lock is re-entrant, which is what lets the spawn share
-    the section rather than being a separate step that a concurrent arrival could
-    race. The worker is asked for first: refusing on queue depth before checking
+    one in-flight slot. The spawn helper assumes the caller already holds the
+    lock and never takes it again, which is what lets it share the section; the
+    lock itself is a plain Lock, so anything called from here must not re-acquire
+    it. The worker is asked for first: refusing on queue depth before checking
     whether anything can run is what previously kept the feature dead after a
     series of failed starts.
     """
