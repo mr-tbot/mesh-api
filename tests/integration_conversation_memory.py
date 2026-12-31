@@ -273,6 +273,32 @@ def main():
           and app.conversation_memory.generation(key) != gen_before,
           json.dumps(app.conversation_memory.messages_for(key, "x")))
 
+    # 10b. The same race on a sender's very first message: nothing is on disk
+    #      yet, so the generation bump is the only thing that can honour the
+    #      request, and the reply must not reveal that nothing had been stored.
+    key10 = "mt|!00000003|dm"
+    app.conversation_memory.forget_sender("mt", "!00000003")
+    pause.set()
+    worker10 = threading.Thread(target=lambda: app.parse_incoming_text(
+        "first ever message, then instantly forgotten", "!00000003", True, 0,
+        network="meshtastic"), daemon=True)
+    worker10.start()
+    paused.wait(10)
+    reply10 = app.parse_incoming_text("/forget", "!00000003", True, 0, network="meshtastic")
+    resume.set()
+    worker10.join(15)
+    pause.clear()
+    paused.clear()
+    resume.clear()
+    check("a first exchange forgotten mid-flight is never stored",
+          app.conversation_memory.messages_for(key10, "x") == [],
+          json.dumps(app.conversation_memory.messages_for(key10, "x")))
+    check("/forget says the same thing whether or not history existed",
+          reply10 is not None and "cleared" in reply10.lower()
+          and not any(d.isdigit() for d in reply10)
+          and "nothing" not in reply10.lower(),
+          f"reply={reply10!r}")
+
     # 11. The idle sweep the monitor thread runs is safe on an empty and a
     #     populated store.
     check("idle prune sweep is safe", app.conversation_memory.prune() >= 0)

@@ -347,10 +347,11 @@ and the accepted shapes are narrow:
 - Meshtastic: `!` plus exactly eight hex digits (the node-db user id). Any other string is a
   display name and gets no memory, including the library's `Unknown` value.
 - MeshCore: `!mc-` plus exactly eight hex characters, which is the pubkey-prefix form the
-  radio builds for a contact. A channel sender on MeshCore is usually parsed out of the
-  message text (`Name: message`) and has no key, so it is **never** accepted, even with
-  `include_channels: true`; a MeshCore channel sender is remembered only when the packet
-  actually carries a pubkey prefix.
+  radio builds for a contact, and **only in a direct message**. A channel sender on MeshCore
+  is usually parsed out of the message text (`Name: message`) and has no key, so it is
+  **never** remembered, even with `include_channels: true`. A channel name that happens to
+  look like eight hex characters is refused as well: on a shared-key channel the radio cannot
+  tell you who sent it, and an id it read out of the message body is not an identity.
 - Telegram usernames, the MCP `MCP` pseudo-sender, WebUI sends, and anything with no sender
   are not principals, so those calls stay one-shot.
 - There is no way for a caller to name a conversation scope directly. `get_ai_response()`
@@ -362,9 +363,7 @@ its node id, so two contacts whose keys share that prefix would share one conver
 store cannot separate what the radio has already merged, and the behaviour is pinned by a test
 and disclosed here rather than quietly trusted. And a scope is not partitioned by backend: if a
 channel agent pins a different provider from the global one, the same conversation scope can be
-replayed to either provider. And a scope is not partitioned
-by backend: if a channel agent pins a different provider from the global one, the same
-conversation scope can be replayed to either provider.
+replayed to either provider.
 
 A private direct message is never replayed into a channel reply, even with
 `include_channels: true`: the scopes are separate keys. Anything that calls the AI without

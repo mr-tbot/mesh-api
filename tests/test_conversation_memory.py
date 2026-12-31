@@ -426,6 +426,37 @@ class TestPersistence(unittest.TestCase):
         self.assertEqual(mem.forget_sender("mt", 12345), 0)
         self.assertEqual(mem.forget_sender("mt", MT, scopes=()), 0)
 
+    def test_invalidate_sender_blocks_a_pending_first_exchange(self):
+        """The /forget race on a message that was never stored yet.
+
+        The handler invalidates before it deletes, so the case that matters is a
+        sender with nothing on disk: the delete finds nothing, and only the
+        generation bump can stop the answer that is still on its way.
+        """
+        mem = ConversationMemory(mem_cfg(self.tmp))
+        key = f"mt|{MT}|dm"
+        gen = mem.generation(key)          # the key enters the map when the
+                                           # request is built, before any write
+        self.assertEqual(mem.stats()["conversations"], 0)
+        self.assertEqual(mem.forget_sender("mt", MT), 0)
+        self.assertEqual(mem.invalidate_sender("mt", MT), 1)
+        # The provider finally answers the request that started before /forget.
+        mem.record_turn(key, "never asked for", "late answer", expect_gen=gen)
+        self.assertEqual(mem.messages_for(key, "x"), [])
+        # Scope and principal still match strictly: a prefix id and the other
+        # radio must not have their generations raised.
+        other = f"mc|{MC}|dm"
+        other_gen = mem.generation(other)
+        mem.invalidate_sender("mt", "!1234567")
+        mem.invalidate_sender("mc", MT)
+        self.assertEqual(mem.generation(other), other_gen)
+        # A sender id that is not an accepted principal has no memory and must
+        # not be able to create entries in the generation map.
+        self.assertEqual(mem.invalidate_sender("mt", "whoever"), 0)
+        self.assertEqual(mem.generation("mt|whoever|dm"), 0)
+        self.assertEqual(mem.invalidate_sender("mt", None), 0)
+        self.assertEqual(mem.invalidate_sender("mt", MT, scopes=()), 0)
+
 
 class TestUsageAndConfig(unittest.TestCase):
     def setUp(self):

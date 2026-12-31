@@ -680,6 +680,46 @@ class ConversationMemory:
             self.flush(force=True)
         return len(keys)
 
+    def invalidate_sender(self, network, sender_id, scopes=("dm",)):
+        """Raise the generation of one sender's conversation keys.
+
+        This is what makes ``/forget`` honest for an exchange that is still in
+        flight: the requester has said "forget this", so a provider answer that
+        arrives afterwards must not be stored even if there was nothing on disk
+        to delete yet (the common case for a first message, where the forget and
+        the request cross over).
+
+        It cannot work by scanning the generation map, because ``generation()``
+        only reads it: a brand-new conversation has no entry there at all until
+        something is written. So the key for each requested scope is built
+        directly from the validated identity and bumped whether or not it exists
+        yet, and any already-tracked key of that sender is bumped with it.
+
+        The identity must be one of the accepted principal shapes, otherwise a
+        caller could inflate the generation map with arbitrary strings. A sender
+        id that is not a principal has no memory, so there is nothing to
+        invalidate.
+        """
+        if not sender_id or not isinstance(sender_id, str):
+            return 0
+        network = {"mt": "mt", "mc": "mc",
+                   "meshtastic": "mt", "meshcore": "mc"}.get((network or "").lower())
+        if not network or not scopes:
+            return 0
+        principal = sender_id.strip()
+        ident_re = _MESH_NODE_ID_RE if network == "mt" else _MC_KEY_ID_RE
+        if not ident_re.match(principal):
+            return 0
+        wanted = {s for s in scopes if isinstance(s, str) and s}
+        keys = {f"{network}|{principal}|{scope}" for scope in wanted}
+        with self._lock:
+            keys |= {k for k in list(self._store) + list(self._gen)
+                     if principal_matches(k, network, principal)
+                     and (split_key(k) or ("", "", ""))[2] in wanted}
+            for key in keys:
+                self._gen[key] = self._gen.get(key, 0) + 1
+            return len(keys)
+
     def purge(self):
         """Remove every conversation (operator action, e.g. feature disabled)."""
         with self._lock:

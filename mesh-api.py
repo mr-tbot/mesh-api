@@ -771,13 +771,18 @@ def _current_memory_key():
     if not ctx:
         return None
     try:
-        # verified: the id came from the radio's own peer handling. Meshtastic
-        # DMs carry a resolved node id; MeshCore DMs carry a pubkey prefix that
-        # the radio truncates to eight characters, so two contacts sharing that
-        # prefix would share a conversation and this is treated as unverified.
-        # Channel senders on both radios are display strings and never verified.
-        verified = (bool(ctx.get("is_direct"))
-                    and (ctx.get("network") or "").lower() == "meshtastic")
+        # ``verified`` answers one question only: did the radio derive this id
+        # from key material, or did it read a display string out of message text?
+        # Meshtastic resolves fromId through the node DB, and MeshCore derives a
+        # DM id from the contact's pubkey prefix, so both are vouched for by the
+        # radio. MeshCore channel broadcasts usually carry no pubkey, so
+        # _sender_id() falls back to a name slug and that is never verified.
+        # The eight-character MeshCore truncation can put two contacts in one
+        # conversation; that limit belongs to the radio's id, is documented in
+        # CONFIGURATION.md, and is pinned by a test. It is not something the
+        # memory layer can repair without a full identity from the radio layer.
+        network_name = (ctx.get("network") or "").lower()
+        verified = bool(ctx.get("is_direct")) and network_name in ("meshtastic", "meshcore")
         return principal_key(ctx["network"], ctx["sender_id"], ctx["is_direct"],
                              ctx.get("channel_idx"), conversation_memory.cfg,
                              verified=verified)
@@ -2320,15 +2325,19 @@ def handle_command(cmd, full_text, sender_id):
       # channel reply could confirm or clear someone else's history. Direct
       # messages only.
       return "Send /forget as a direct message to clear your own history."
+    # Invalidate first, then delete. A sender who asks to be forgotten while an
+    # answer is still in flight must not have that answer stored afterwards, and
+    # for a first message there is nothing on disk to delete yet, so the
+    # generation bump is the part that actually honours the request.
+    conversation_memory.invalidate_sender(prefix, sender_id, scopes=("dm",))
     removed = conversation_memory.forget_sender(prefix, sender_id, scopes=("dm",))
     if removed and not conversation_memory.flush(force=True):
       return ("⚠️ Cleared your history in this run, but the store file could not be "
               "written, so it may come back after a restart.")
-    if removed:
-      # No counts: confirming how many conversations existed is a small leak to
-      # whoever is reading the reply.
-      return "🧹 Cleared your stored conversations. Radio logs and the message archive are not affected."
-    return "Nothing stored for you to clear."
+    # One answer for both cases. "Nothing was stored" versus "cleared N
+    # conversations" tells a reader whether this sender has history at all, which
+    # is a small disclosure, and the counts themselves are not useful on a radio.
+    return "🧹 Your stored conversations are cleared. Radio logs and the message archive are not affected."
   elif cmd in AI_COMMANDS:
     user_prompt = full_text[len(cmd):].strip()
     if AI_PROVIDER == "home_assistant" and HOME_ASSISTANT_ENABLE_PIN:
