@@ -21,6 +21,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+import conversation_memory      # noqa: E402  (needs ROOT on the path)
 
 received = []
 pause = threading.Event()      # set to make the provider stall
@@ -61,7 +64,12 @@ def free_port():
 
 def base_cfg(rundir, port, **memory):
     mem = {"enabled": True, "store_path": os.path.join(rundir, "data", "conversation_memory.json"),
-           "retention_days": 7, "max_context_tokens": 400}
+           "retention_days": 7, "max_context_tokens": 400,
+           # Generous for the flood check below: 1000 stranger guards must fit, so
+           # the check measures whether a flood displaces a real sender's guard
+           # rather than whether the byte cap works (that is pinned separately,
+           # with a deliberately small budget).
+           "gen_guard_seconds": 60, "gen_protect_seconds": 30, "gen_guard_bytes": 20000}
     mem.update(memory)
     return {
         "ai_provider": "openai_compatible",
@@ -309,14 +317,79 @@ def main():
     #     router rather than the store API.
     for i in range(1000):
         app.parse_incoming_text("/forget", f"!{i:08x}", True, 0, network="meshtastic")
-    guards = app.conversation_memory.stats()["generation_guards"]
-    bound = (app.conversation_memory.cfg["max_conversations"]
-             + app.conversation_memory.cfg["gen_guard_entries"])
+    stats = app.conversation_memory.stats()
+    budget = app.conversation_memory.cfg["gen_guard_bytes"]
+    # Everything in this flood was raised seconds ago, so it is all inside the
+    # protection window and none of it is offered up to the ordinary budget. The
+    # bound that holds here is the ceiling; the budget is enforced once entries
+    # are allowed to age out, which the next check shows.
+    ceiling = budget * conversation_memory._GEN_GUARD_CEILING_FACTOR
     check("a flood of /forget from strangers stays bounded",
-          guards <= bound,
-          f"guards={guards} bound={bound} "
-          f"(max_conversations={app.conversation_memory.cfg['max_conversations']}, "
-          f"gen_guard_entries={app.conversation_memory.cfg['gen_guard_entries']})")
+          stats["generation_guard_bytes"] <= ceiling,
+          f"guards={stats['generation_guards']} "
+          f"bytes={stats['generation_guard_bytes']} ceiling={ceiling} budget={budget}")
+    # 12b. The consequence of the flood, end to end: a real sender says /forget
+    #      while the provider is still answering, and 1000 stranger /forget
+    #      commands arrive inside that window. A cap that evicted guards purely by
+    #      age dropped this sender's marker (its conversation had just been
+    #      deleted, which makes it an orphan) and the withdrawn answer was stored.
+    key11 = "mt|!000000ab|dm"
+    app.conversation_memory.forget_sender("mt", "!000000ab")
+    gen11 = app.conversation_memory.generation(key11)
+    pause.set()
+    worker11 = threading.Thread(target=lambda: app.parse_incoming_text(
+        "question withdrawn under a flood", "!000000ab", True, 0, network="meshtastic"),
+        daemon=True)
+    worker11.start()
+    paused.wait(10)
+    for i in range(1000):
+        app.parse_incoming_text("/forget", f"!{0x1000 + i:08x}", True, 0, network="meshtastic")
+    app.parse_incoming_text("/forget", "!000000ab", True, 0, network="meshtastic")
+    resume.set()
+    worker11.join(15)
+    pause.clear()
+    paused.clear()
+    resume.clear()
+    check("a stranger flood cannot re-admit a withdrawn answer",
+          app.conversation_memory.messages_for(key11, "x") == []
+          and app.conversation_memory.generation(key11) > gen11,
+          json.dumps(app.conversation_memory.stats()) + " "
+          + json.dumps(app.conversation_memory.messages_for(key11, "x")))
+    stats2 = app.conversation_memory.stats()
+    check("the guard table still fits its ceiling after the second flood",
+          stats2["generation_guard_bytes"] <= ceiling,
+          json.dumps(stats2))
+    # Age the entries out and let the idle sweep reclaim them: now the configured
+    # budget itself is what the table comes back to.
+    original = app.conversation_memory._clock
+    app.conversation_memory._clock = lambda: original() + 3600
+    try:
+        app.conversation_memory.prune()
+    finally:
+        app.conversation_memory._clock = original
+    stats2b = app.conversation_memory.stats()
+    check("an aged-out guard table comes back down to its configured budget",
+          stats2b["generation_guard_bytes"] <= budget,
+          json.dumps(stats2b))
+
+    # 12c. An undersized byte budget must still stop somewhere, and it must pay
+    #      for that headroom with the guards that are worth least. Small budget,
+    #      real store object, real clock.
+    tight = conversation_memory.ConversationMemory(
+        {"enabled": True, "store_path": os.path.join(rundir, "data", "tight_memory.json"),
+         "gen_guard_seconds": 300, "gen_protect_seconds": 120, "gen_guard_bytes": 1040})
+    peak = 0
+    for i in range(500):
+        tight.invalidate_sender("mt", f"!{i:08x}")
+        peak = max(peak, tight.stats()["generation_guard_bytes"])
+    stats3 = tight.stats()
+    newest = tight.generation("mt|!000001f3|dm")     # the last guard raised
+    oldest = tight.generation("mt|!00000000|dm")     # the first guard raised
+    check("an undersized budget stops at its ceiling and releases the oldest guards",
+          1040 < peak <= 2080 and 1040 < stats3["generation_guard_bytes"] <= 2080
+          and newest == 1 and oldest == 0,
+          json.dumps({"peak": peak, **stats3, "newest": newest, "oldest": oldest}))
+
     reply_flood, _bf = dm("/forget")
     check("the flood did not change what /forget says to a real sender",
           reply_flood is not None and "cleared" in reply_flood.lower()

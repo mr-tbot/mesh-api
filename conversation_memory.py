@@ -63,6 +63,16 @@ CHARS_PER_TOKEN = 4.0
 _MESH_NODE_ID_RE = re.compile(r"^![0-9a-fA-F]{8}$")
 _MC_KEY_ID_RE = re.compile(r"^!mc-[0-9a-fA-F]{8}$")
 
+# Rough cost of one generation-guard entry: the two dict slots, the int counter,
+# a monotonic timestamp and the key string. Measured, then rounded up: the point
+# is an honest order of magnitude for a budget, not a profiler report.
+_GEN_ENTRY_BASE_BYTES = 64
+
+# How far past gen_guard_bytes the guard table may sit before the cap stops
+# respecting the protection window. Sized as a multiple of the configured budget
+# so raising the budget raises the ceiling with it.
+_GEN_GUARD_CEILING_FACTOR = 2
+
 # Defaults. All overridable from the ``memory`` block in config.json.
 DEFAULTS = {
     "enabled": False,
@@ -78,12 +88,17 @@ DEFAULTS = {
     "store_path": "data/conversation_memory.json",
     "max_store_bytes": 512000,
     # A /forget has to keep a small marker so a provider answer that was already
-    # in flight is still refused after the conversation is gone. Those markers
-    # are bounded: they expire after gen_guard_seconds and the count is capped by
-    # gen_guard_entries, so a stream of /forget from senders who never had a
-    # conversation cannot grow process memory without limit.
+    # in flight is still refused after the conversation is gone. Those markers are
+    # bounded: they expire after gen_guard_seconds, and the whole table is
+    # capped at gen_guard_bytes, so a stream of /forget from senders who never had
+    # a conversation cannot grow process memory without limit. A guard younger
+    # than gen_protect_seconds is the one still refusing an answer that is on its
+    # way: those are only evicted once everything older has gone and the table has
+    # reached twice gen_guard_bytes, so a flood of /forget cannot buy back room by
+    # dropping the marker that is currently keeping somebody's withdrawn answer out.
     "gen_guard_seconds": 300,
-    "gen_guard_entries": 200,
+    "gen_protect_seconds": 120,
+    "gen_guard_bytes": 16384,
 }
 
 
@@ -235,7 +250,13 @@ class ConversationMemory:
         # can arrive from a spoofed id, so both the window and the count are
         # clamped: the cost of an attacker spamming /forget stays bounded.
         self.cfg["gen_guard_seconds"] = _as_int(self.cfg, "gen_guard_seconds", 5, 3600)
-        self.cfg["gen_guard_entries"] = _as_int(self.cfg, "gen_guard_entries", 1, 100000)
+        self.cfg["gen_protect_seconds"] = _as_int(self.cfg, "gen_protect_seconds", 1, 3600)
+        self.cfg["gen_guard_bytes"] = _as_int(self.cfg, "gen_guard_bytes", 256, 16 * 1024 * 1024)
+        if self.cfg["gen_protect_seconds"] >= self.cfg["gen_guard_seconds"]:
+            # A protection window that outlives the expiry window is not a
+            # protection window; it is the expiry window under another name, and
+            # the cap would then never be able to evict anything.
+            self.cfg["gen_protect_seconds"] = max(1, self.cfg["gen_guard_seconds"] - 1)
         self.log = log or (lambda msg: print(msg))
         self._clock = clock
         self._lock = threading.RLock()
@@ -280,6 +301,13 @@ class ConversationMemory:
         Entries are validated rather than trusted: a hand-edited or half-written
         file must not be able to smuggle an unbounded conversation back in.
         """
+        with self._lock:
+            self._load_locked()
+
+    def _load_locked(self):
+        # Separated from load() so the locking lives in one place: construction
+        # calls this directly, and a later caller going through load() gets the
+        # same lock the rest of the public API uses.
         path = self.store_path
         if not os.path.exists(path):
             return
@@ -407,6 +435,10 @@ class ConversationMemory:
                 self._usage = {k: v for k, v in self._usage.items() if k in self._store}
                 snapshot["usage"] = self._usage
                 self._dirty = True
+            # Eviction above can leave guards for conversations that no longer
+            # exist; sweeping here keeps the bound enforced by traffic rather than
+            # only by the idle sweep, which may be an hour away.
+            self._sweep_gens_locked()
             size = len(self._serialised(snapshot))
             if size > limit:
                 self._warn("store-too-big-write")
@@ -551,6 +583,7 @@ class ConversationMemory:
             self._store.pop(key, None)
             self._usage.pop(key, None)
             self._bump_gen(key)
+        self._sweep_gens_locked()
         self._warn("store-evict")
 
     def _prune_locked(self, quiet=False):
@@ -631,6 +664,10 @@ class ConversationMemory:
                 cost -= estimate_tokens(dropped["content"])
         return replay
 
+    def _guard_bytes(self):
+        """Footprint of the guard table, counted the way the cap counts it."""
+        return sum(_GEN_ENTRY_BASE_BYTES + 2 * len(key) for key in self._gen)
+
     def _bump_gen(self, key):
         """Raise one conversation's generation and mark when it happened.
 
@@ -648,32 +685,87 @@ class ConversationMemory:
 
         A guard matters while an in-flight request from that conversation may
         still land. Once the window has passed, a surviving entry only records
-        that somebody once said /forget, which is worth roughly a tenth of a
-        microsecond of memory per entry and nothing else. Left alone, a public
-        install would accumulate one permanent entry per distinct sender who ever
-        typed the command, and radio sender ids are spoofable, so that table has
-        to expire and be capped.
+        that somebody once said /forget: a few dozen bytes and nothing else. Left
+        alone, a public install would accumulate one entry per distinct sender who
+        ever typed the command, and radio sender ids are spoofable, so the table
+        has to expire and be capped.
+
+        Two clocks matter. ``gen_guard_seconds`` is when a guard is simply
+        pointless: nothing can still be in flight, so the entry is dropped.
+        ``gen_protect_seconds`` is when a guard is still load-bearing: a provider
+        that is slow but within its timeout can answer inside that span, and a
+        forgotten exchange must not come back. The cap may only evict guards that
+        have passed the protection horizon; dropping a guard inside it is what
+        re-admits the reply the user had just withdrawn. Inside the window the byte
+        budget is therefore a target rather than a hard wall, with the absolute
+        ceiling in ``_GEN_GUARD_CEILING_FACTOR`` as the memory backstop.
         """
-        horizon = self._clock() - self.cfg["gen_guard_seconds"]
+        now = self._clock()
+        horizon = now - self.cfg["gen_guard_seconds"]
+        protect = now - self.cfg["gen_protect_seconds"]
         for key in list(self._gen):
             if key in self._store:
                 continue
+            # An entry with no stamp predates this accounting (or came from a
+            # store written before it existed), so its age is unknown and it is
+            # treated as protected rather than assumed ancient.
             stamp = self._gen_ts.get(key)
-            if stamp is None or stamp <= horizon:
+            if stamp is not None and stamp <= horizon:
                 self._gen.pop(key, None)
                 self._gen_ts.pop(key, None)
-        # Guards for live conversations are never dropped, so the cap can be
-        # exceeded honestly on a busy install; the over-cap entries are the newest
-        # ones, which are the ones still worth keeping.
-        cap = self.cfg["max_conversations"] + self.cfg["gen_guard_entries"]
-        over = len(self._gen) - cap
-        if over <= 0:
+        # A flood of /forget from ids that never had a conversation cannot grow
+        # this table without limit, which matters because radio sender ids are
+        # spoofable. What the cap is allowed to drop is ordered by how much the
+        # entry is still worth: expired guards first, then the oldest guards that
+        # have already run out of protection. Guards raised inside the protection
+        # window are not offered up to buy headroom, and that ordering is not a
+        # nicety: a /forget deletes its own conversation, which turns its guard into
+        # an orphan, so a cap that trimmed orphans purely by age let a stranger
+        # flood in the same instant evict exactly the marker that was refusing that
+        # user's in-flight answer.
+        budget = self.cfg["gen_guard_bytes"]
+        spent = self._guard_bytes()
+        if spent <= budget:
             return
-        orphans = sorted((k for k in self._gen if k not in self._store),
+        orphans = [k for k in self._gen if k not in self._store]
+        expired = sorted((k for k in orphans if self._gen_ts.get(k, 0) <= horizon),
                          key=lambda k: self._gen_ts.get(k, 0))
-        for key in orphans[:over]:
+        past_due = sorted((k for k in orphans
+                           if horizon < self._gen_ts.get(k, 0) <= protect),
+                          key=lambda k: self._gen_ts.get(k, 0))
+        fresh = sorted((k for k in orphans if self._gen_ts.get(k, 0) > protect),
+                       key=lambda k: self._gen_ts.get(k, 0))
+        # Expired guards go first, then the oldest guards that have already run
+        # out of protection. Guards inside the protection window are not offered up
+        # to buy headroom, and that ordering is not a nicety: a guard's own /forget
+        # deletes its conversation, which makes it an orphan, so on a coarse clock a
+        # stranger flood in the same instant evicts exactly the marker that is
+        # currently refusing that user's in-flight answer.
+        for key in expired + past_due:
+            if spent <= budget:
+                return
             self._gen.pop(key, None)
             self._gen_ts.pop(key, None)
+            spent -= _GEN_ENTRY_BASE_BYTES + 2 * len(key)
+        # Backstop. A sustained flood inside the protection window can leave the
+        # table over budget until entries age out, so there is an absolute ceiling
+        # past which even protected guards are dropped, oldest first. That is a
+        # memory guarantee bought by weakening the privacy guarantee, so it sits as
+        # far out as it can: an attacker reaching it has already flooded the radio
+        # with more /forget traffic than the budget is sized for.
+        ceiling = budget * _GEN_GUARD_CEILING_FACTOR
+        if spent <= ceiling:
+            return
+        # Reclaiming down to the budget in one go would take the whole protected
+        # set with it, including the guard raised a moment ago. Release the oldest
+        # protected guards, and no more than it takes to get back under the ceiling:
+        # the newest entries are the ones with a provider round trip actually open.
+        by_age = sorted(fresh, key=lambda k: self._gen_ts.get(k, 0))
+        room = max(1, (spent - ceiling) // _GEN_ENTRY_BASE_BYTES + 1)
+        for key in by_age[:min(room, len(by_age) - 1)]:
+            self._gen.pop(key, None)
+            self._gen_ts.pop(key, None)
+            spent -= _GEN_ENTRY_BASE_BYTES + 2 * len(key)
 
     def generation(self, key):
         """Current generation of a conversation, for a later record_turn call."""
@@ -814,6 +906,7 @@ class ConversationMemory:
                 "max_context_tokens": self.cfg["max_context_tokens"],
                 "store_path": self.store_path,
                 "generation_guards": len(self._gen),
+            "generation_guard_bytes": self._guard_bytes(),
                 "last_usage": dict(self._usage),
             }
 

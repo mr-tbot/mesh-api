@@ -470,24 +470,113 @@ class TestPersistence(unittest.TestCase):
         self.assertEqual(mem.invalidate_sender("mt", MT), 0)
         self.assertEqual(mem.generation(f"mt|{MT}|dm"), 0)
 
-    def test_generation_guards_are_bounded_against_sender_spam(self):
-        """/forget from many senders who never had a conversation.
+    def test_stranger_flood_cannot_grow_the_guard_table(self):
+        """/forget from many senders who never had a conversation stays capped.
 
         Radio sender ids are spoofable, so a stream of /forget from ids that were
-        never stored must not become a permanent per-id table in the process. The
-        bound is max_conversations plus gen_guard_entries.
+        never stored must not become a permanent per-id table. The bound is hard,
+        not deferred: it holds during the flood, because a bound that only applies
+        once a window has passed is not a bound against a flood.
         """
-        mem = ConversationMemory(mem_cfg(self.tmp, max_conversations=5, gen_guard_entries=20))
-        key = f"mt|{MT}|dm"
-        mem.record_turn(key, "asked", "answered")
+        mem = ConversationMemory(mem_cfg(self.tmp, max_conversations=5, gen_guard_bytes=1600),
+                                 clock=lambda: 1000.0)
+        for i in range(5):
+            mem.record_turn(f"mt|!0000000{i}|dm", "asked", "answered")
+        peak = 0
         for i in range(500):
             mem.invalidate_sender("mt", f"!{i:08x}")
-            self.assertLessEqual(mem.stats()["generation_guards"], 25)
-        # The spam neither raised the live conversation's generation nor dropped
-        # anything it stored: /forget from somebody else is not a reason to stop
-        # remembering this conversation.
-        self.assertEqual(mem.generation(key), 0)
-        self.assertEqual(len(mem.messages_for(key, "x")), 2)
+            peak = max(peak, mem.stats()["generation_guard_bytes"])
+        # Every guard in this flood is brand new, so the ordinary budget is not
+        # available to pay for them; the hard bound that holds is the ceiling.
+        self.assertLessEqual(peak, 3200)
+        self.assertGreater(peak, 1600)
+        self.assertEqual(mem.stats()["conversations"], 5)
+
+    def test_stranger_flood_cannot_displace_an_in_flight_guard(self):
+        """The cap must never evict the guard that is currently protecting an answer.
+
+        A /forget deletes its conversation, which turns its own guard into an
+        orphan, and orphan guards are exactly what a cap wants to trim. Trimming by
+        age regardless of the protection window let a stranger flood re-admit the
+        reply the user had just withdrawn.
+        """
+        mem = ConversationMemory(mem_cfg(self.tmp, max_conversations=2,
+                                         gen_guard_bytes=20000, gen_protect_seconds=120),
+                                 clock=lambda: 1000.0)
+        key = f"mt|{MT}|dm"
+        mem.record_turn(key, "earlier question", "earlier answer")
+        gen = mem.generation(key)
+        self.assertEqual(mem.invalidate_sender("mt", MT), 1)
+        self.assertEqual(mem.generation(key), gen + 1)
+        for i in range(200):
+            mem.invalidate_sender("mt", f"!{i:08x}")
+        self.assertEqual(mem.generation(key), gen + 1)
+        # The provider finally answers the withdrawn request: still refused.
+        mem.record_turn(key, "late question", "late answer", expect_gen=gen)
+        self.assertEqual([t["content"] for t in mem.messages_for(key, "x")],
+                         ["earlier question", "earlier answer"])
+
+    def test_a_young_guard_survives_a_flood_its_budget_can_cover(self):
+        """The case that matters operationally: a stranger flood cannot re-admit
+        an answer that somebody just withdrew.
+
+        This is the review's High finding stated as a test. A /forget deletes its
+        own conversation, which turns its guard into an orphan, and orphan guards
+        are exactly what a cap wants to trim. Trimming by age alone let a flood of
+        /forget from ids that never had a conversation drop the one marker that was
+        currently refusing a real user's in-flight answer. The budget here is sized
+        to hold the flood, which is the realistic configuration.
+        """
+        clock = {"t": 1000.0}
+        mem = ConversationMemory(mem_cfg(self.tmp, gen_guard_seconds=300,
+                                         gen_protect_seconds=120, gen_guard_bytes=50000),
+                                 clock=lambda: clock["t"])
+        key = f"mt|{MT}|dm"
+        mem.record_turn(key, "asked", "answered")
+        asked_gen = mem.generation(key)                # what the request was built against
+        mem.forget_sender("mt", MT)                    # the user says /forget
+        self.assertEqual(mem.messages_for(key, "x"), [])
+        for i in range(500):
+            clock["t"] += 0.5                          # a busy radio
+            mem.invalidate_sender("mt", f"!{i:08x}")   # flood inside the protection window
+        self.assertLessEqual(mem.stats()["generation_guard_bytes"], 50000)
+        self.assertEqual(mem.generation(key), asked_gen + 1)
+        # The provider finally answers the withdrawn request.
+        mem.record_turn(key, "late", "late answer", expect_gen=asked_gen)
+        self.assertEqual(mem.messages_for(key, "x"), [])
+
+    def test_an_undersized_budget_releases_the_oldest_protected_guards(self):
+        """Memory wins in the end, and it says so by choosing the oldest victims.
+
+        A budget too small for a flood is a configuration nobody should run, but it
+        must not turn into unbounded memory: past twice the budget the cap starts
+        releasing protected guards, oldest first, and trims back to the budget.
+        """
+        clock = {"t": 1000.0}
+        mem = ConversationMemory(mem_cfg(self.tmp, gen_guard_seconds=300,
+                                         gen_protect_seconds=120, gen_guard_bytes=1040),
+                                 clock=lambda: clock["t"])
+        peak = 0
+        for i in range(500):
+            mem.invalidate_sender("mt", f"!{i:08x}")
+            peak = max(peak, mem.stats()["generation_guard_bytes"])
+        self.assertLessEqual(peak, 2080)
+        self.assertGreater(peak, 1040)             # the budget really was exceeded
+        # Two ways this probe can lie, and it did: the ids are formatted in hex, so
+        # 500 of them run 0x00000000..0x000001f3, and the key needs the scope suffix
+        # that principal_key builds. Query the bare id and generation() answers 0 for
+        # every entry, which looks like total eviction instead of a working table.
+        present = [i for i in range(500) if mem.generation(f"mt|!{i:08x}|dm") == 1]
+        self.assertTrue(present)
+        self.assertEqual(present[-1], 499)                        # newest kept
+        self.assertGreater(present[0], 400)                       # oldest released
+        self.assertEqual(present, list(range(present[0], 500)))
+        stats = mem.stats()
+        self.assertLessEqual(stats["generation_guard_bytes"], 2080)   # the ceiling holds
+        self.assertGreater(stats["generation_guard_bytes"], 1040)     # budget is a target
+        clock["t"] += 301                       # let the window pass, then sweep
+        mem.prune()
+        self.assertLessEqual(mem.stats()["generation_guard_bytes"], 1040)
 
     def test_guard_for_a_live_conversation_outlives_the_window(self):
         """An invalidation is not swept while its conversation still exists.

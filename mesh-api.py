@@ -674,6 +674,46 @@ if not isinstance(MEMORY_CONFIG, dict):
     MEMORY_CONFIG = {}
 
 
+def _memory_guard_timeout_check(mem):
+    """Warn when a provider can answer later than the forget guard lasts.
+
+    /forget refuses an answer that is still in flight by raising the conversation's
+    generation, and that refusal is guaranteed for gen_protect_seconds. If a
+    provider can take longer than that to reply, the marker may be gone by the time
+    the answer lands, and the forgotten exchange comes back. The guard window and
+    the provider timeout are separate settings, so the mismatch is worth one line
+    at startup, with the number to set.
+    """
+    window = mem.cfg["gen_protect_seconds"]
+    timeouts = []
+    for label, value in (("openai_compatible_timeout", OPENAI_COMPAT_TIMEOUT),
+                         ("grok_timeout", GROK_TIMEOUT),
+                         ("openrouter_timeout", OPENROUTER_TIMEOUT),
+                         ("groq_timeout", GROQ_TIMEOUT),
+                         ("deepseek_timeout", DEEPSEEK_TIMEOUT),
+                         ("mistral_timeout", MISTRAL_TIMEOUT)):
+        try:
+            timeouts.append((label, int(value)))
+        except (TypeError, ValueError):
+            continue
+    for name, ep in (AI_ENDPOINTS or {}).items():
+        if isinstance(ep, dict):
+            try:
+                timeouts.append((f"endpoint {name}", int(ep.get("timeout", 60) or 60)))
+            except (TypeError, ValueError):
+                continue
+    slowest = max((t for t in timeouts if t[1] > window), default=None)
+    if slowest is not None:
+        worst = max(t[1] for t in timeouts)
+        info_print(f"⚠️ conversation memory: {slowest[0]} can answer after "
+                   f"{slowest[1]}s, longer than gen_protect_seconds={window}s; a reply "
+                   f"that arrives that late after /forget will be stored again. Set "
+                   f"memory.gen_protect_seconds to at least {worst}; under a flood of "
+                   f"/forget from stranger ids the cap can only evict guards older "
+                   f"than that window, so a wider gen_guard_bytes keeps more of "
+                   f"them protected.")
+
+
 def _setup_conversation_memory():
     """Build the memory store once, from the ``memory`` config block.
 
@@ -695,6 +735,7 @@ def _setup_conversation_memory():
     # back to the unchanged one-shot behaviour with one actionable line.
     try:
         conversation_memory = ConversationMemory(MEMORY_CONFIG, log=info_print)
+        _memory_guard_timeout_check(conversation_memory)
         stats = conversation_memory.stats()
         print(f"💬 Conversation memory on: {stats['conversations']} conversation(s), "
               f"{stats['turns']} turn(s), keeps the last {stats['retention_days']} day(s) "
