@@ -403,9 +403,9 @@ outbound request from the machine that runs your radios.
   thread so the radio keeps receiving while a search is in flight.
 - Per-request budgets bound the work: at most 3 model calls (fixed), and configurable
   defaults of 2 searches, 5 results per search and 3,200 characters of search text,
-  under a 30-second timeout budget for one executed request turn. Each model call and
-  search gets only the time left in that budget, never more than the endpoint's own
-  timeout, and nothing new starts once the budget is used up. It is not a wall clock:
+  under a 30-second timeout budget for one executed request turn. Each model call gets
+  only the time left in that budget, never more than the endpoint's own timeout, and
+  each search gets the time left. Nothing new starts once the budget is used up. It is not a wall clock:
   work already in flight is not cancelled and the answer can land after the budget is
   gone. Rate limits cap requests per sender and per minute. Searched text is passed as
   data, is not stored, and is not replayed into later turns.
