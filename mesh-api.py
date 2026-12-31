@@ -597,8 +597,14 @@ def _effective_int_setting(cfg, key):
     low, high = _WEB_TOOLS_LIMITS[key]
     fallback = _WEB_TOOLS_LIMIT_DEFAULTS.get(key, low)
     try:
+        # A JSON number written as 1e309 parses to infinity, and int(inf) raises
+        # OverflowError, which is neither TypeError nor ValueError. This runs while
+        # config is being read, before anything is listening: a validation helper
+        # that raises takes the whole application down over a typo, which is worse
+        # for the operator than the typo itself. NaN lands in ValueError, and a
+        # non-numeric string does too, so the three failure shapes stay together.
         value = int(cfg.get(key, fallback))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
     return max(low, min(value, high))
 
@@ -1954,6 +1960,10 @@ web_tools = None
 WEB_TOOLS_STATUS = "disabled"
 _web_jobs = None
 _web_worker = None
+# The queue _web_worker is consuming. A worker retires when this stops being the
+# active queue, and admission needs it to tell a live consumer from a live worker
+# that is on its way out.
+_web_worker_queue = None
 _web_pool_lock = threading.Lock()
 # endpoint key -> the state dict of the job holding that slot. A dict rather than
 # a set so a stale slot can be recognised: state["phase"] is still "queued" and
@@ -2233,9 +2243,14 @@ def _start_web_worker_locked(jobs):
     only for the spawn, and the queue is handed to the new thread as an argument
     so it never needs the lock to begin working.
     """
-    global _web_worker
+    global _web_worker, _web_worker_queue
     worker = _web_worker
-    if worker is not None and worker.is_alive():
+    # A retiring worker stays alive for up to one poll interval after the pool
+    # swaps queues, so liveness alone is not "somebody will run this job": the
+    # worker also has to be the one consuming this queue. Returning a retiring
+    # consumer would let admission put a job on a queue nobody reads and still
+    # report a live worker.
+    if worker is not None and worker.is_alive() and _web_worker_queue is jobs:
         return worker
     candidate = threading.Thread(target=_web_worker_loop, args=(jobs,),
                                  name="web-tools-worker", daemon=True)
@@ -2243,10 +2258,11 @@ def _start_web_worker_locked(jobs):
         candidate.start()
     except (RuntimeError, OSError) as e:
         print(f"⚠️ Could not start the web search worker: {e}")
-        if _web_worker is not None and _web_worker.is_alive():
+        if _web_worker is not None and _web_worker.is_alive() and _web_worker_queue is jobs:
             return _web_worker
         return None
     _web_worker = candidate
+    _web_worker_queue = jobs
     return candidate
 
 
@@ -2258,7 +2274,8 @@ def _ensure_web_worker():
     caller that only needs a consumer (and the tests that pin single-worker
     behaviour under concurrent admission) can ask for one without taking a slot.
     A failed start (a thread limit on a small box) leaves the next call able to
-    try again, and a worker that died is replaced.
+    try again, a worker that died is replaced, and a worker still attached to a
+    superseded queue is replaced too rather than counted as this queue's consumer.
 
     Returns the thread that is now live, or None when no worker is available.
     Callers must not accept work when they get None.
@@ -2316,12 +2333,14 @@ def _submit_web_job(job, endpoint_key, network, sender_id, reply):
     if jobs is None:
         return "Web search is unavailable right now."
 
-    # Belt and braces for the one window left: a worker that dies between the
-    # start check above and the enqueue. state["cancel"] withdraws *this* job by
-    # identity. Pulling an item back out of the queue with get_nowait() would take
-    # whoever is at the head instead, which discards a job that was already
-    # accepted, leaves that job's endpoint busy flag set for the rest of the run,
-    # and leaves this job queued anyway.
+    # A job is never put on the queue unless a live worker on that queue was
+    # already found, and it is never taken back afterwards. "Cancel it later" is not
+    # a guarantee: a worker parked in get() takes the entry the moment it lands,
+    # and it is already past its cancellation check before any later code can set
+    # the flag, so the refused job would still call the search engine and still
+    # reply, on top of the apology already sent. Refusing before the enqueue has no
+    # such window, and nothing has to be unpicked: the queue keeps exactly the jobs
+    # that were accepted.
     #
     # state["phase"] says what is actually true about the job, because a job that
     # is waiting its turn and a job whose worker died look identical from the
@@ -2363,6 +2382,11 @@ def _submit_web_job(job, endpoint_key, network, sender_id, reply):
         worker = _start_web_worker_locked(jobs)
         if worker is None:
             return "Web search is unavailable right now."
+        if not worker.is_alive():
+            # A worker that is already gone when we look at it cannot reach a job
+            # enqueued after that, so refuse here rather than enqueue and cancel:
+            # nothing enters the queue, and no apology is followed by an answer.
+            return "Web search is unavailable right now."
         try:
             jobs.put_nowait(wrapper)
         except queue.Full:
@@ -2374,26 +2398,17 @@ def _submit_web_job(job, endpoint_key, network, sender_id, reply):
         state["phase"] = "queued"
         state["worker"] = worker
         _web_endpoint_busy[endpoint_key] = state
-        if not worker.is_alive():
-            # The worker died in the moment between starting it and taking the
-            # slot. Withdraw this job by identity, as above, rather than trying to
-            # pull it back out of a FIFO queue.
-            state["cancel"] = True
-            state["phase"] = "done"
-            if _web_endpoint_busy.get(endpoint_key) is state:
-                _web_endpoint_busy.pop(endpoint_key, None)
-            return "Web search is unavailable right now."
     return None
 
 # get_ai_response returns this when it has queued the answer itself (see
 # _submit_web_job): the caller must not try to reply again.
 #
-# A job can now only be withdrawn if its worker died between the start check and
-# the enqueue, which is rare; such a job stays in the queue as an inert entry that
-# the next worker skips. The queue depth is bounded by max_queue, so the entries
-# that can accumulate there are bounded too, and admission asks for a live worker
-# before the backlog is consulted, so a queue full of stale entries never wedges
-# the feature shut.
+# A job is refused before it is enqueued, so a refused request never enters the
+# queue and never needs unpicking. The entries that can sit in the queue are the
+# accepted ones, bounded by max_queue, and admission asks for a live worker on the
+# active queue before the backlog is consulted, so a queue left full by a worker
+# that died mid-poll is drained by its replacement instead of wedging the feature
+# shut.
 WEB_TOOLS_ASYNC = object()
 
 

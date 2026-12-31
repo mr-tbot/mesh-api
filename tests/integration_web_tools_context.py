@@ -23,6 +23,7 @@ import json
 import os
 import queue as queue_mod
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -135,7 +136,13 @@ def main():
     os.chdir(rundir)
     failures = []
 
+    attempted = []
+
     def check(label, ok, detail=""):
+        # The total is counted, not written down: a hand-counted number can drift
+        # from the checks that actually ran, and a count that quietly exceeds the
+        # real number of checks is how a skipped check looks like a passing one.
+        attempted.append(label)
         print(("PASS  " if ok else "FAIL  ") + label + (("   " + detail) if detail else ""))
         if not ok:
             failures.append(label)
@@ -273,12 +280,16 @@ def main():
                                          if t.name == "web-tools-worker"
                                          and t.is_alive()], timeout=3.0)
 
-        # ---- 8. a withdrawn job must not disturb anybody else's ----
-        # The window being produced is a worker that dies between the start check
-        # and the enqueue. Withdrawal has to be by identity: the old code pulled
-        # the FIFO head off with get_nowait(), which discarded a job that had
-        # already been accepted, left that job's endpoint busy for the rest of the
-        # run, and left the refused job queued anyway.
+        # ---- 8. a refused job must never enter the queue ----
+        # A request that comes back "unavailable" must be exactly that. The first
+        # version of this code enqueued the job, discovered the worker had died,
+        # and then tried to undo it: first with Queue.get_nowait(), which pulled off
+        # whoever happened to be at the head (somebody else's accepted job), then by
+        # flagging the entry cancelled. Neither is safe. A worker parked in get()
+        # takes an entry the instant it lands and is past its cancellation check
+        # before any later code can set the flag, so a "refused" search would still
+        # call the search engine and still reply, after the apology. Refusing before
+        # the enqueue has no such window.
         ran = []
         real_launcher = app._start_web_worker_locked
 
@@ -291,27 +302,28 @@ def main():
         pool_quiet8 = drain_web_pool()
         app._web_worker = None
         with redirect_stdout(io.StringIO()):
-            refused8 = app._submit_web_job(lambda: ran.append("withdrawn"), "http://127.0.0.1:1",
+            refused8 = app._submit_web_job(lambda: ran.append("refused"), "http://127.0.0.1:1",
                                            "meshtastic", "!00000011", lambda _t: None)
-        app._start_web_worker_locked = real_launcher
         jobs8 = app._web_jobs
-        check("a job whose worker died is refused and withdrawn",
+        check("a job with no live worker is refused",
               pool_quiet8 and isinstance(refused8, str) and "unavailable" in refused8.lower()
               and ran == [],
               f"quiet={pool_quiet8} refused={refused8!r} ran={ran}")
-        check("a withdrawn job leaves its endpoint free rather than busy forever",
+        check("a refused job never reaches the queue, so it can never reach the backend",
+              jobs8.qsize() == 0 and jobs8.unfinished_tasks == 0 and ran == [],
+              f"qsize={jobs8.qsize()} unfinished={jobs8.unfinished_tasks} ran={ran}")
+        check("a refused request leaves its endpoint free rather than busy forever",
               "http://127.0.0.1:1" not in app._web_endpoint_busy,
               str(sorted(app._web_endpoint_busy)))
-        inert_left = jobs8.qsize()
+        app._start_web_worker_locked = real_launcher
         with redirect_stdout(io.StringIO()):
             app._submit_web_job(lambda: ran.append("accepted"), "http://127.0.0.1:2",
                                 "meshtastic", "!00000012", lambda _t: None)
         drained = wait_for(lambda: "accepted" in ran and jobs8.qsize() == 0
                            and jobs8.unfinished_tasks == 0)
-        check("the next worker skips the inert entry and runs the surviving job",
+        check("the endpoint works again on the next request after a refused one",
               drained and app._web_worker is not None and app._web_worker.is_alive(),
-              f"ran={ran} inert={inert_left} qsize={jobs8.qsize()} "
-              f"unfinished={jobs8.unfinished_tasks}")
+              f"ran={ran} qsize={jobs8.qsize()} unfinished={jobs8.unfinished_tasks}")
 
         # A slot held by a job that can never run is reclaimed by the next request
         # for that endpoint instead of staying locked for the whole run.
@@ -407,6 +419,57 @@ def main():
               and theft2 == ["stale ran"],
               f"drained={drained_here} first={first!r} third={third!r} "
               f"held_is_live={held_after is live_state} phase={phase_after} theft={theft2}")
+
+        # A running job whose worker is about to disappear still owns its slot. The
+        # reclaim rule is for an entry nobody will ever reach, and the only signal
+        # that separates "queued behind a dead worker" from "in flight" is the phase
+        # the wrapper set: dropping that condition hands a search that is already
+        # talking to the model its endpoint to a second request.
+        running_ran = []
+        dead_worker = threading.Thread(target=lambda: None, name="web-tools-worker")
+        dead_worker.start()
+        wait_for(lambda: not dead_worker.is_alive(), timeout=2.0)
+        run_key = "http://127.0.0.1:6"
+        app._web_endpoint_busy.pop(run_key, None)
+        app._web_endpoint_busy[run_key] = {"cancel": False, "phase": "running",
+                                           "worker": dead_worker}
+        with redirect_stdout(io.StringIO()):
+            displaced = app._submit_web_job(lambda: running_ran.append("displaced"), run_key,
+                                            "meshtastic", "!0000001f", lambda _t: None)
+        kept = app._web_endpoint_busy.get(run_key) or {}
+        check("a running job keeps its endpoint slot even if its worker is gone",
+              isinstance(displaced, str) and "already running" in displaced
+              and kept.get("phase") == "running" and running_ran == [],
+              f"second={displaced!r} kept={kept} ran={running_ran}")
+        app._web_endpoint_busy.pop(run_key, None)
+
+        # A worker that is alive but retiring must not be counted as the consumer of
+        # the new queue. It exits on its next poll, so a job accepted against it
+        # would sit on a queue nobody reads while admission reports a live worker.
+        drain_web_pool()
+        app._web_worker = None
+        park2 = threading.Event()
+        stale_worker_thread = threading.Thread(target=lambda: park2.wait(10),
+                                               name="web-tools-worker")
+        stale_worker_thread.start()
+        old_queue = app._web_jobs
+        app._web_worker = stale_worker_thread          # alive, and consuming old_queue
+        app._web_worker_queue = old_queue
+        new_queue = queue_mod.Queue(maxsize=app._web_queue_maxsize())
+        app._web_jobs = new_queue
+        with redirect_stdout(io.StringIO()):
+            chosen = app._start_web_worker_locked(new_queue)
+        # Liveness is read before the pool is drained again: drain_web_pool() below
+        # retires the worker this check just caused to be started, and asking it
+        # afterwards would report a healthy replacement as dead.
+        replaced = (chosen is not stale_worker_thread and app._web_worker_queue is new_queue
+                    and app._web_worker is chosen and chosen is not None
+                    and chosen.is_alive())
+        park2.set()
+        drain_web_pool()
+        check("a retiring worker is not handed the queue it is leaving", replaced,
+              f"same_thread={chosen is stale_worker_thread} "
+              f"queue_is_new={app._web_worker_queue is new_queue}")
 
         # ---- 9. the built-in AI command is answered off the receive thread ----
         # Slash commands route before every gate, so answering one inline stalls
@@ -504,15 +567,26 @@ def main():
         # at 5, a 0 runs at the floor, and an oversize value runs at the ceiling.
         depth_log = []
         depth_ok = True
-        for written, expect in (("5", 5), (0, 1), (100, 32), ("nonsense", 3)):
+        # A JSON number written as 1e309 parses to infinity, and int(inf) raises
+        # OverflowError rather than ValueError; NaN raises ValueError. Both have to
+        # land on the fallback, because this runs while config is being read.
+        for written, expect in (("5", 5), (0, 1), (100, 32), ("nonsense", 3),
+                                (float("inf"), 3), (float("nan"), 3)):
             buf = io.StringIO()
-            with redirect_stdout(buf):
-                app._validate_web_tools_settings({"max_queue": written})
-            app.WEB_TOOLS_CONFIG = {"max_queue": written}
-            got = app._web_queue_maxsize()
+            raised = None
+            try:
+                with redirect_stdout(buf):
+                    app._validate_web_tools_settings({"max_queue": written})
+                app.WEB_TOOLS_CONFIG = {"max_queue": written}
+                got = app._web_queue_maxsize()
+            except Exception as exc:  # noqa: BLE001
+                # A value that raises here is the crash this check exists to catch;
+                # record it as a failed check rather than letting it end the run.
+                raised, got = exc, None
             depth_log.append(f"{written!r}->warn:{'using %d.' % expect in buf.getvalue()},"
-                             f"queue:{got}")
-            depth_ok = depth_ok and got == expect and f"using {expect}." in buf.getvalue()
+                             f"queue:{got}" + (f",raised:{raised!r}" if raised else ""))
+            depth_ok = (depth_ok and got == expect and raised is None
+                        and f"using {expect}." in buf.getvalue())
         app.WEB_TOOLS_CONFIG = dict(original_web_cfg)
         check("the max_queue warning and the queue depth agree", depth_ok, " ".join(depth_log))
         # The ceiling is behaviour, not prose: an oversize depth must be clamped
@@ -520,15 +594,49 @@ def main():
         # backlog of radio replies.
         bounds_log = []
         bounds_ok = True
-        for written, expect in ((100, 32), (-5, 1), (0, 1), (33, 32), (7, 7)):
-            app.WEB_TOOLS_CONFIG = {"max_queue": written}
-            got = app._web_queue_maxsize()
-            built = queue_mod.Queue(maxsize=got).maxsize
-            bounds_log.append(f"{written}->{got}")
-            bounds_ok = bounds_ok and got == expect and built == expect
+        for written, expect in ((100, 32), (-5, 1), (0, 1), (33, 32), (7, 7),
+                                (float("inf"), 3), (float("nan"), 3)):
+            raised = None
+            try:
+                app.WEB_TOOLS_CONFIG = {"max_queue": written}
+                got = app._web_queue_maxsize()
+                built = queue_mod.Queue(maxsize=got).maxsize
+            except Exception as exc:  # noqa: BLE001
+                raised, got, built = exc, None, None
+            bounds_log.append(f"{written}->{got}" + (f",raised:{raised!r}" if raised else ""))
+            bounds_ok = bounds_ok and got == expect and built == expect and raised is None
         app.WEB_TOOLS_CONFIG = dict(original_web_cfg)
         check("the documented max_queue bounds are enforced where the queue is built",
               bounds_ok, " ".join(bounds_log))
+
+        # Everything above calls the validator by hand, which cannot show that
+        # startup runs it, and cannot show that a bad value is survivable: the
+        # validation happens while config is being read, before anything is
+        # listening, so an exception there is an application that never starts.
+        # Boot the real module in its own process against a hand-broken config.
+        boot_dir = tempfile.mkdtemp(prefix="meshapi-boot-")
+        with open(os.path.join(boot_dir, "config.json"), "w", encoding="utf-8") as fh:
+            # 1e309 is valid JSON and parses to infinity; int(inf) raises
+            # OverflowError, which is neither TypeError nor ValueError.
+            fh.write('{\n  "web_tools": {\n    "enabled": false,\n'
+                     '    "allow_dms": "false",\n    "allow_channels": "true",\n'
+                     '    "max_queue": 1e309,\n    "bogus": 1\n  }\n}\n')
+        boot = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, %r); m = __import__('mesh-api'); "
+             "print('BOOTSTATUS', m.WEB_TOOLS_STATUS, 'DEPTH', m._web_queue_maxsize())" % ROOT],
+            cwd=boot_dir, capture_output=True, text=True, timeout=180)
+        boot_out = boot.stdout + boot.stderr
+        check("a hand-broken web_tools config still boots, warning instead of crashing",
+              boot.returncode == 0 and "Traceback" not in boot_out
+              and "web_tools.allow_dms must be true or false; using true" in boot_out
+              and "web_tools.allow_channels must be true or false; using false" in boot_out
+              and "web_tools.max_queue must be a whole number between 1 and 32; using 3" in boot_out
+              and "unknown web_tools setting 'bogus'" in boot_out
+              and "DEPTH 3" in boot_out,
+              f"rc={boot.returncode} out={(boot.stdout.strip().splitlines() or [''])[-1]!r} "
+              f"err={boot.stderr.strip()[-200:]!r}")
+        shutil.rmtree(boot_dir, ignore_errors=True)
 
         # ---- 12. the worker pool keeps exactly one consumer ----
         # Retire the current worker by handing the pool a new queue: the loop
@@ -581,7 +689,7 @@ def main():
         threading.Thread.start = _refusing_start
         try:
             for _ in range(6):
-                app._web_worker, app._web_worker_started = None, False
+                app._web_worker = None
                 app._web_jobs = queue_mod.Queue(maxsize=app._web_queue_maxsize())
                 refused13 = app._submit_web_job(lambda: None, "http://127.0.0.1:9",
                                                 "meshtastic", "!00000016", lambda _t: None)
@@ -592,7 +700,7 @@ def main():
               and app._web_jobs.qsize() == 0,
               f"refused={refused13!r} qsize={app._web_jobs.qsize()}")
 
-        total = 28
+        total = len(attempted)
         print(f"\n{total - len(failures)}/{total} checks passed")
         return 1 if failures else 0
     finally:
