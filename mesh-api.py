@@ -702,9 +702,12 @@ def _memory_guard_timeout_check(mem):
                 timeouts.append((f"endpoint {name}", int(ep.get("timeout", 60) or 60)))
             except (TypeError, ValueError):
                 continue
-    slowest = max((t for t in timeouts if t[1] > window), default=None)
+    # Compare on the seconds. max() over the pairs alone compares the label first,
+    # which names whichever setting sorts last alphabetically while quoting a
+    # timeout from a different provider.
+    slowest = max((t for t in timeouts if t[1] > window), key=lambda t: t[1], default=None)
     if slowest is not None:
-        worst = max(t[1] for t in timeouts)
+        worst = slowest[1]
         info_print(f"⚠️ conversation memory: {slowest[0]} can answer after "
                    f"{slowest[1]}s, longer than gen_protect_seconds={window}s; a reply "
                    f"that arrives that late after /forget will be stored again. Set "

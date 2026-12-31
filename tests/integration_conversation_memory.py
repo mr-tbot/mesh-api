@@ -429,6 +429,51 @@ def main():
     os.chdir(ROOT)
     time.sleep(0.1)
 
+    # ---- the startup warning that pairs the guard window with provider timeouts ----
+    # gen_protect_seconds and the provider timeouts are separate settings, and the
+    # guard guarantee only holds while the window outlasts the slowest reply. The
+    # warning is the operator's only notice of the mismatch, so which provider it
+    # names matters.
+    class _Window:
+        cfg = {"gen_protect_seconds": 120}
+
+    _TIMEOUT_ATTRS = ("OPENAI_COMPAT_TIMEOUT", "GROK_TIMEOUT", "OPENROUTER_TIMEOUT",
+                      "GROQ_TIMEOUT", "DEEPSEEK_TIMEOUT", "MISTRAL_TIMEOUT")
+    saved = {name: getattr(app, name) for name in _TIMEOUT_ATTRS}
+    saved["AI_ENDPOINTS"] = app.AI_ENDPOINTS
+    saved["info_print"] = app.info_print
+    printed = []
+    try:
+        app.info_print = printed.append
+        app.AI_ENDPOINTS = {}
+        for name in _TIMEOUT_ATTRS:
+            setattr(app, name, 60)
+        app.OPENAI_COMPAT_TIMEOUT, app.GROK_TIMEOUT = 300, 500
+        app._memory_guard_timeout_check(_Window())
+        warned = [line for line in printed if "conversation memory" in line]
+        check("the timeout warning names the slowest provider, not the first slow one",
+              len(warned) == 1 and "grok_timeout" in warned[0] and "500s" in warned[0]
+              and "at least 500" in warned[0],
+              f"warned={warned}")
+        printed.clear()
+        app.OPENAI_COMPAT_TIMEOUT, app.GROK_TIMEOUT = 60, 30
+        app._memory_guard_timeout_check(_Window())
+        check("the timeout warning stays quiet when every provider answers inside the window",
+              not [line for line in printed if "conversation memory" in line],
+              f"printed={printed}")
+        printed.clear()
+        app.AI_ENDPOINTS = {"fast": {"model": "m"}, "slow": {"model": "m", "timeout": 400}}
+        app._memory_guard_timeout_check(_Window())
+        warned = [line for line in printed if "conversation memory" in line]
+        check("a named endpoint timeout is covered by the warning too",
+              len(warned) == 1 and "endpoint slow" in warned[0] and "400s" in warned[0],
+              f"warned={warned}")
+    except Exception as exc:  # noqa: BLE001
+        check("the timeout warning works", False, f"{exc.__class__.__name__}: {exc}")
+    finally:
+        for name, value in saved.items():
+            setattr(app, name, value)
+
     failed = [name for name, ok, _ in checks if not ok]
     print(f"\n{len(checks) - len(failed)}/{len(checks)} integration checks passed")
     if failed:

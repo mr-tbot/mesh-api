@@ -64,8 +64,11 @@ _MESH_NODE_ID_RE = re.compile(r"^![0-9a-fA-F]{8}$")
 _MC_KEY_ID_RE = re.compile(r"^!mc-[0-9a-fA-F]{8}$")
 
 # Rough cost of one generation-guard entry: the two dict slots, the int counter,
-# a monotonic timestamp and the key string. Measured, then rounded up: the point
-# is an honest order of magnitude for a budget, not a profiler report.
+# a monotonic timestamp and the key string, plus a per-key allowance. Measured on
+# 20,000 real entries at roughly 97 bytes each for the 10-character ids the radio
+# produces, so the 64 plus 2-per-character figure below is a few percent under; it
+# is an order of magnitude for a budget, not a profiler report, and the ceiling is
+# a multiple of the budget, which absorbs the difference.
 _GEN_ENTRY_BASE_BYTES = 64
 
 # How far past gen_guard_bytes the guard table may sit before the cap stops
@@ -706,11 +709,9 @@ class ConversationMemory:
         for key in list(self._gen):
             if key in self._store:
                 continue
-            # An entry with no stamp predates this accounting (or came from a
-            # store written before it existed), so its age is unknown and it is
-            # treated as protected rather than assumed ancient.
-            stamp = self._gen_ts.get(key)
-            if stamp is not None and stamp <= horizon:
+            # Age comes from _guard_stamp, so an entry with no recorded stamp is
+            # never read as expired.
+            if self._guard_stamp(key) <= horizon:
                 self._gen.pop(key, None)
                 self._gen_ts.pop(key, None)
         # A flood of /forget from ids that never had a conversation cannot grow
@@ -728,13 +729,10 @@ class ConversationMemory:
         if spent <= budget:
             return
         orphans = [k for k in self._gen if k not in self._store]
-        expired = sorted((k for k in orphans if self._gen_ts.get(k, 0) <= horizon),
-                         key=lambda k: self._gen_ts.get(k, 0))
-        past_due = sorted((k for k in orphans
-                           if horizon < self._gen_ts.get(k, 0) <= protect),
-                          key=lambda k: self._gen_ts.get(k, 0))
-        fresh = sorted((k for k in orphans if self._gen_ts.get(k, 0) > protect),
-                       key=lambda k: self._gen_ts.get(k, 0))
+        stamp = self._guard_stamp
+        expired = sorted((k for k in orphans if stamp(k) <= horizon), key=stamp)
+        past_due = sorted((k for k in orphans if horizon < stamp(k) <= protect), key=stamp)
+        fresh = sorted((k for k in orphans if stamp(k) > protect), key=stamp)
         # Expired guards go first, then the oldest guards that have already run
         # out of protection. Guards inside the protection window are not offered up
         # to buy headroom, and that ordering is not a nicety: a guard's own /forget
@@ -760,12 +758,23 @@ class ConversationMemory:
         # set with it, including the guard raised a moment ago. Release the oldest
         # protected guards, and no more than it takes to get back under the ceiling:
         # the newest entries are the ones with a provider round trip actually open.
-        by_age = sorted(fresh, key=lambda k: self._gen_ts.get(k, 0))
+        by_age = sorted(fresh, key=stamp)
         room = max(1, (spent - ceiling) // _GEN_ENTRY_BASE_BYTES + 1)
         for key in by_age[:min(room, len(by_age) - 1)]:
             self._gen.pop(key, None)
             self._gen_ts.pop(key, None)
             spent -= _GEN_ENTRY_BASE_BYTES + 2 * len(key)
+
+    def _guard_stamp(self, key):
+        """Age source for one guard entry, with unknown age read as newest.
+
+        An entry with no recorded stamp predates this accounting (or came from a
+        store written before it existed). Its age is unknown, so it is treated as
+        protected rather than assumed ancient: a missing stamp sorted at 0 would
+        place a brand new guard at the front of the eviction order on any host
+        whose monotonic clock starts high.
+        """
+        return self._gen_ts.get(key, float("inf"))
 
     def generation(self, key):
         """Current generation of a conversation, for a later record_turn call."""

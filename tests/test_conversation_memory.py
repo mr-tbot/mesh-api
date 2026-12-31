@@ -578,6 +578,35 @@ class TestPersistence(unittest.TestCase):
         mem.prune()
         self.assertLessEqual(mem.stats()["generation_guard_bytes"], 1040)
 
+    def test_a_guard_with_no_stamp_is_not_treated_as_ancient(self):
+        """Unknown age is not maximum age.
+
+        Both passes over the guard table (expiry and the byte cap) classify an
+        entry with no recorded timestamp as protected. They used to disagree: the
+        cap read a missing stamp as 0, i.e. as old as the clock can show, which on
+        a host whose monotonic clock starts high would drop the newest guard in
+        the first reclaim pass. Guards are not persisted today, so no live code
+        path produces a missing stamp; the test exists so that a later change
+        which does persist them cannot reintroduce the split.
+        """
+        mem = ConversationMemory(mem_cfg(self.tmp, gen_guard_seconds=300,
+                                         gen_protect_seconds=120, gen_guard_bytes=1040),
+                                 clock=lambda: 1e12)
+        key = f"mt|{MT}|dm"
+        self.assertEqual(mem.invalidate_sender("mt", MT), 1)
+        del mem._gen_ts[key]                          # the entry this test is about
+        for i in range(200):
+            mem.invalidate_sender("mt", f"!{i:08x}")  # a flood, over the budget
+        self.assertEqual(mem.generation(key), 1)
+        # And the guard is still doing its job, rather than the key having been
+        # dropped and reset to an unprotected zero: the withdrawn answer stays out,
+        # while a fresh exchange from the same sender is stored normally.
+        mem.record_turn(key, "late", "late answer", expect_gen=0)
+        self.assertEqual(mem.messages_for(key, "x"), [])
+        mem.record_turn(key, "asked again", "answered again")
+        self.assertEqual([t["content"] for t in mem.messages_for(key, "x")],
+                         ["asked again", "answered again"])
+
     def test_guard_for_a_live_conversation_outlives_the_window(self):
         """An invalidation is not swept while its conversation still exists.
 
