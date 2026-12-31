@@ -71,6 +71,11 @@ _MC_KEY_ID_RE = re.compile(r"^!mc-[0-9a-fA-F]{8}$")
 # a multiple of the budget, which absorbs the difference.
 _GEN_ENTRY_BASE_BYTES = 64
 
+# Stand-in age for a guard entry with no recorded timestamp: newer than anything
+# the clock can report, so the unknown-age entry is protected rather than offered
+# up first. Comparison only, never stored or printed.
+_GEN_STAMP_UNKNOWN = float("inf")
+
 # How far past gen_guard_bytes the guard table may sit before the cap stops
 # respecting the protection window. Sized as a multiple of the configured budget
 # so raising the budget raises the ceiling with it.
@@ -733,12 +738,8 @@ class ConversationMemory:
         expired = sorted((k for k in orphans if stamp(k) <= horizon), key=stamp)
         past_due = sorted((k for k in orphans if horizon < stamp(k) <= protect), key=stamp)
         fresh = sorted((k for k in orphans if stamp(k) > protect), key=stamp)
-        # Expired guards go first, then the oldest guards that have already run
-        # out of protection. Guards inside the protection window are not offered up
-        # to buy headroom, and that ordering is not a nicety: a guard's own /forget
-        # deletes its conversation, which makes it an orphan, so on a coarse clock a
-        # stranger flood in the same instant evicts exactly the marker that is
-        # currently refusing that user's in-flight answer.
+        # The two groups are ordered by what the entries are still worth, not by
+        # how much room they would free: the whole rationale is in the docstring.
         for key in expired + past_due:
             if spent <= budget:
                 return
@@ -772,9 +773,11 @@ class ConversationMemory:
         store written before it existed). Its age is unknown, so it is treated as
         protected rather than assumed ancient: a missing stamp sorted at 0 would
         place a brand new guard at the front of the eviction order on any host
-        whose monotonic clock starts high.
+        whose monotonic clock starts high. The sentinel is a comparison value only;
+        it never enters a stored payload or a log line, and it must not start doing
+        either, because it is not a number a store format should have to carry.
         """
-        return self._gen_ts.get(key, float("inf"))
+        return self._gen_ts.get(key, _GEN_STAMP_UNKNOWN)
 
     def generation(self, key):
         """Current generation of a conversation, for a later record_turn call."""

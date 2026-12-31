@@ -606,6 +606,14 @@ class TestPersistence(unittest.TestCase):
         mem.record_turn(key, "asked again", "answered again")
         self.assertEqual([t["content"] for t in mem.messages_for(key, "x")],
                          ["asked again", "answered again"])
+        # The "unknown age" sentinel stays a comparison value: the store this run
+        # writes must stay plain JSON, so a future change that starts persisting
+        # guard timestamps cannot quietly emit Infinity into the file.
+        mem.flush(force=True)
+        with open(mem.store_path, encoding="utf-8") as fh:
+            raw = fh.read()
+        self.assertNotIn("Infinity", raw)
+        json.loads(raw)
 
     def test_guard_for_a_live_conversation_outlives_the_window(self):
         """An invalidation is not swept while its conversation still exists.
