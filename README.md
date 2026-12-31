@@ -400,7 +400,7 @@ outbound request from the machine that runs your radios.
 - A searched answer is delivered back to the message that asked for it; if the radio
   reconnects while the search runs, that answer is dropped rather than resent. Searched
   answers, including those from the built-in AI command, run on one bounded worker
-  thread so the radio keep receiving while a search is in flight.
+  thread so the radio keeps receiving while a search is in flight.
 - Per-request budgets cap model calls (at most 3), search calls (2), search text
   (3,200 characters) and total time (30 seconds); rate limits cap requests per sender
   and per minute. Searched text is passed as data, is not stored, and is not replayed

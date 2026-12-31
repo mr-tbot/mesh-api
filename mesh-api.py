@@ -580,7 +580,11 @@ _WEB_TOOLS_EXTRA_KEYS = ("enabled", "endpoints", "allow_dms", "allow_channels", 
 _WEB_TOOLS_BOOL_KEYS = ("enabled", "allow_dms", "allow_channels")
 _WEB_TOOLS_BOOL_DEFAULTS = {"enabled": False, "allow_dms": True, "allow_channels": False}
 # Bounds the operator cannot push past, whatever config.json says.
-_WEB_TOOLS_LIMITS = {"max_queue": (0, 32)}
+# max_queue: the documented range is 1..32. A 0 is accepted and clamped up to 1
+# by _web_queue_maxsize rather than rejected, because a zero-depth queue would
+# silently disable the feature while leaving it switched on.
+_WEB_TOOLS_LIMITS = {"max_queue": (1, 32)}
+_WEB_TOOLS_LIMIT_DEFAULTS = {"max_queue": 3}
 
 
 def _validate_web_tools_settings(cfg: dict):
@@ -600,16 +604,21 @@ def _validate_web_tools_settings(cfg: dict):
             # avoid printing the same warning twice on one boot.
             if key != "enabled":
                 print(f"⚠️ web_tools.{key} must be true or false; using "
-                      f"{WEB_TOOLS_BOOL_DEFAULTS.get(key, False)}.")
+                      f"{str(_WEB_TOOLS_BOOL_DEFAULTS.get(key, False)).lower()}.")
             continue
         bounds = _WEB_TOOLS_LIMITS.get(key)
         if bounds is not None:
-            try:
-                low, high = bounds
-                if not isinstance(value, int) or isinstance(value, bool) or not (low <= value <= high):
-                    print(f"⚠️ web_tools.{key} must be an integer between {low} and {high}; using default.")
-            except TypeError:
-                print(f"⚠️ web_tools.{key} must be an integer; using default.")
+            low, high = bounds
+            fallback = _WEB_TOOLS_LIMIT_DEFAULTS.get(key, low)
+            if (not isinstance(value, int) or isinstance(value, bool)
+                    or value < low or value > high):
+                # Say which number is actually going to be used. Promising the
+                # "default" while the reader coerces something else is how a
+                # warning line stops being trustworthy.
+                print(f"⚠️ web_tools.{key} must be a whole number between {low} and "
+                      f"{high}; using {fallback}.")
+            elif value == 0:
+                print(f"⚠️ web_tools.{key} of 0 would disable the feature; using 1.")
 
 
 # Safeguards and network behavior toggles
@@ -1931,7 +1940,10 @@ _web_jobs = None
 _web_worker = None
 _web_worker_started = False
 _web_pool_lock = threading.Lock()
-_web_endpoint_busy = set()
+# endpoint key -> the state dict of the job holding that slot. A dict rather than
+# a set so a stale slot can be recognised: state["started"] stays False for a job
+# that no live worker will ever reach.
+_web_endpoint_busy = {}
 
 
 @dataclass(frozen=True)
@@ -2281,67 +2293,97 @@ def _submit_web_job(job, endpoint_key, network, sender_id, reply):
     messages. One in-flight job per endpoint and a bounded queue keep the cost
     visible instead of letting a flood of DMs fan out.
 
-    Admission is one critical section: the endpoint busy check, the enqueue and
-    the worker spawn all happen under the same lock, so a job is never accepted
+    Admission is one critical section: the endpoint busy check, the worker spawn
+    and the enqueue all happen under the same lock, so a job is never accepted
     unless a live worker exists to run it, and two arrivals cannot both take the
     one in-flight slot. The lock is re-entrant, which is what lets the spawn share
     the section rather than being a separate step that a concurrent arrival could
-    race.
+    race. The worker is asked for first: refusing on queue depth before checking
+    whether anything can run is what previously kept the feature dead after a
+    series of failed starts.
     """
     jobs = _web_queue()
     if jobs is None:
         return "Web search is unavailable right now."
 
-    # state["cancel"] is how a job is withdrawn. Pulling an item back out of the
-    # queue with get_nowait() would take whoever is at the head instead: it
-    # discards a job that was already accepted, leaves that job's endpoint busy
-    # flag set for the rest of the run, and leaves this job queued anyway. A
-    # withdrawn job stays in the queue as an inert entry that the next worker
-    # skips, and its endpoint flag is cleared here because it never started.
-    state = {"cancel": False, "started": False}
+    # Belt and braces for the one window left: a worker that dies between the
+    # start check above and the enqueue. state["cancel"] withdraws *this* job by
+    # identity. Pulling an item back out of the queue with get_nowait() would take
+    # whoever is at the head instead, which discards a job that was already
+    # accepted, leaves that job's endpoint busy flag set for the rest of the run,
+    # and leaves this job queued anyway.
+    #
+    # state["phase"] says what is actually true about the job, because a job that
+    # is waiting its turn and a job whose worker died look identical from the
+    # queue: both are entries nobody has run. Collapsing the two into a boolean
+    # made the reclaim rule below free a slot that was legitimately held, so two
+    # searches for one endpoint could run at once.
+    state = {"cancel": False, "phase": "pending", "worker": None}
 
     def wrapper():
         if state["cancel"]:
             return
-        state["started"] = True
+        state["phase"] = "running"
         try:
             reply(job())
         except Exception as e:
             print(f"⚠️ Web tools request failed: {e}")
         finally:
             with _web_pool_lock:
-                _web_endpoint_busy.discard(endpoint_key)
+                if _web_endpoint_busy.get(endpoint_key) is state:
+                    _web_endpoint_busy.pop(endpoint_key, None)
 
     with _web_pool_lock:
-        if endpoint_key in _web_endpoint_busy:
+        held = _web_endpoint_busy.get(endpoint_key)
+        if (held is not None and held["phase"] == "queued"
+                and not (held["worker"] is not None and held["worker"].is_alive())):
+            # Nobody will ever run that job: it never left the queue and the
+            # worker that was going to run it is gone. Free the slot rather than
+            # leaving the endpoint locked for the rest of the run.
+            _web_endpoint_busy.pop(endpoint_key, None)
+            held["cancel"] = True
+        if _web_endpoint_busy.get(endpoint_key) is not None:
             return "Web search is already running for this endpoint; try again in a moment."
+        # Ask for a worker before looking at the backlog. A queue that is full of
+        # withdrawn entries from an earlier failed start is not "busy": nothing is
+        # running, and refusing on the queue depth alone would keep the feature
+        # dead until a restart even after thread creation starts working again.
+        # A live worker drains those inert entries within its poll interval, so a
+        # genuinely full queue is a short-lived condition worth reporting as one.
+        worker = _start_web_worker_locked(jobs)
+        if worker is None:
+            return "Web search is unavailable right now."
         try:
             jobs.put_nowait(wrapper)
         except queue.Full:
-            return "Web search is busy right now; try again in a moment."
-        _web_endpoint_busy.add(endpoint_key)
-        if _start_web_worker_locked(jobs) is None:
-            # No worker could be started and none is alive, so nothing has
-            # consumed this job. Withdraw it, clear this endpoint's flag, and give
-            # the caller an answer instead of silence. A later request starts a
-            # fresh worker, which skips the inert entry and runs the rest.
+            return "Web search is unavailable right now; try again in a moment."
+        # The slot is taken in the same locked section as the enqueue, so two
+        # arrivals cannot both be accepted for one endpoint, and the worker that
+        # owns it is recorded, which is what lets a later arrival tell a job
+        # waiting its turn from a job whose worker died before it dequeued.
+        state["phase"] = "queued"
+        state["worker"] = worker
+        _web_endpoint_busy[endpoint_key] = state
+        if not worker.is_alive():
+            # The worker died in the moment between starting it and taking the
+            # slot. Withdraw this job by identity, as above, rather than trying to
+            # pull it back out of a FIFO queue.
             state["cancel"] = True
-            if not state["started"]:
-                # The job never ran, so nothing else will clear its flag. If it
-                # somehow had started, the worker's own finally owns that and this
-                # must not clear a flag belonging to a job in flight.
-                _web_endpoint_busy.discard(endpoint_key)
+            state["phase"] = "done"
+            if _web_endpoint_busy.get(endpoint_key) is state:
+                _web_endpoint_busy.pop(endpoint_key, None)
             return "Web search is unavailable right now."
     return None
 
 # get_ai_response returns this when it has queued the answer itself (see
 # _submit_web_job): the caller must not try to reply again.
 #
-# A withdrawn job stays in the queue as an inert entry that the next worker
-# skips. The queue depth is bounded by max_queue, so the entries that can
-# accumulate there are bounded too: at most one per refused request, and a
-# refusal means the worker could not start at all, which is a box-level failure
-# rather than normal traffic.
+# A job can now only be withdrawn if its worker died between the start check and
+# the enqueue, which is rare; such a job stays in the queue as an inert entry that
+# the next worker skips. The queue depth is bounded by max_queue, so the entries
+# that can accumulate there are bounded too, and admission asks for a live worker
+# before the backlog is consulted, so a queue full of stale entries never wedges
+# the feature shut.
 WEB_TOOLS_ASYNC = object()
 
 

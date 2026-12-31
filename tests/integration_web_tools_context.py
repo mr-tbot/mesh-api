@@ -110,6 +110,11 @@ class NoSleepTime:
     time = staticmethod(time.time)
 
 
+def _refusing_start(self, *args, **kwargs):
+    """Stand in for the box running out of threads."""
+    raise RuntimeError("can't start new thread")
+
+
 def wait_for(predicate, timeout=8.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -256,56 +261,78 @@ def main():
               wait_for(lambda: len(sent) >= 1))
 
         # ---- 8. a withdrawn job must not disturb anybody else's ----
-        # The failure being produced is real: Thread.start() raising for the worker
-        # (a thread limit on a small box). The old rollback pulled the head of the
-        # FIFO queue off with get_nowait(), which threw away a job that had already
-        # been accepted, left that job's endpoint busy for the rest of the run, and
-        # left the refused job queued anyway.
-        real_jobs8 = app._web_jobs
-        real_worker8 = app._web_worker
-        real_started8 = app._web_worker_started
-        jobs8 = queue_mod.Queue(maxsize=app._web_queue_maxsize())
-        app._web_jobs = jobs8
-        app._web_worker = None
-        app._web_worker_started = False
+        # The window being produced is a worker that dies between the start check
+        # and the enqueue. Withdrawal has to be by identity: the old code pulled
+        # the FIFO head off with get_nowait(), which discarded a job that had
+        # already been accepted, left that job's endpoint busy for the rest of the
+        # run, and left the refused job queued anyway.
         ran = []
-        fail_once = {"left": 1}
+        real_launcher = app._start_web_worker_locked
 
-        def flaky_start(self, *a, **kw):
-            if self.name == "web-tools-worker" and fail_once["left"]:
-                fail_once["left"] -= 1
-                raise RuntimeError("thread limit reached")
-            return real_start(self, *a, **kw)
+        def dead_worker_launcher(jobs_arg):
+            dead = threading.Thread(target=lambda: None, name="web-tools-worker")
+            dead.start()          # exits at once: a worker that is already gone
+            return dead
 
-        threading.Thread.start = flaky_start
+        app._start_web_worker_locked = dead_worker_launcher
         with redirect_stdout(io.StringIO()):
             refused8 = app._submit_web_job(lambda: ran.append("withdrawn"), "http://127.0.0.1:1",
                                            "meshtastic", "!00000011", lambda _t: None)
-        held = jobs8.qsize()
-        busy_after = set(app._web_endpoint_busy)
-        time.sleep(0.3)
-        check("a withdrawn job does not throw away an accepted one",
-              isinstance(refused8, str) and "unavailable" in refused8.lower()
-              and held == 1 and ran == [],
-              f"refused={refused8!r} held={held} ran={ran}")
-        check("a withdrawn job does not leave its endpoint busy forever",
-              "http://127.0.0.1:1" not in busy_after, str(sorted(busy_after)))
-        threading.Thread.start = real_start
+        app._start_web_worker_locked = real_launcher
+        jobs8 = app._web_jobs
+        check("a job whose worker died is refused and withdrawn",
+              isinstance(refused8, str) and "unavailable" in refused8.lower() and ran == [],
+              f"refused={refused8!r} ran={ran}")
+        check("a withdrawn job leaves its endpoint free rather than busy forever",
+              "http://127.0.0.1:1" not in app._web_endpoint_busy,
+              str(sorted(app._web_endpoint_busy)))
+        inert_left = jobs8.qsize()
         with redirect_stdout(io.StringIO()):
             app._submit_web_job(lambda: ran.append("accepted"), "http://127.0.0.1:2",
                                 "meshtastic", "!00000012", lambda _t: None)
-        drained = wait_for(lambda: ran == ["accepted"] and jobs8.qsize() == 0
-                            and jobs8.unfinished_tasks == 0)
-        check("the next worker runs the surviving job and keeps queue accounting honest",
-              drained and jobs8.unfinished_tasks == 0 and app._web_worker_started is True,
-              f"ran={ran} qsize={jobs8.qsize()} unfinished={jobs8.unfinished_tasks}")
-        app._web_jobs = real_jobs8
-        app._web_worker = real_worker8
-        app._web_worker_started = real_started8
-        if app._web_worker is None or not app._web_worker.is_alive():
-            app._web_worker = None
-            app._web_worker_started = False
-            app._ensure_web_worker()
+        drained = wait_for(lambda: "accepted" in ran and jobs8.qsize() == 0
+                           and jobs8.unfinished_tasks == 0)
+        check("the next worker skips the inert entry and runs the surviving job",
+              drained and app._web_worker_started is True,
+              f"ran={ran} inert={inert_left} qsize={jobs8.qsize()} "
+              f"unfinished={jobs8.unfinished_tasks}")
+
+        # A slot held by a job that can never run is reclaimed by the next request
+        # for that endpoint instead of staying locked for the whole run.
+        stale_worker = threading.Thread(target=lambda: None, name="web-tools-worker")
+        stale_worker.start()
+        wait_for(lambda: not stale_worker.is_alive(), timeout=2.0)
+        app._web_endpoint_busy["http://127.0.0.1:3"] = {
+            "cancel": False, "phase": "queued", "worker": stale_worker}
+        with redirect_stdout(io.StringIO()):
+            refused8b = app._submit_web_job(lambda: ran.append("reclaimed"), "http://127.0.0.1:3",
+                                            "meshtastic", "!00000013", lambda _t: None)
+        check("a stale endpoint slot is reclaimed, not obeyed",
+              refused8b is None and wait_for(lambda: "reclaimed" in ran, timeout=5.0),
+              f"refused={refused8b!r} ran={ran} busy={sorted(app._web_endpoint_busy)}")
+
+        # The other side of the same rule: a job that is genuinely in front of a
+        # live worker owns its endpoint slot, and a second arrival for that
+        # endpoint is refused. Treating "not started yet" as abandonment here would
+        # let two searches run against one model endpoint at once.
+        slot_ran = []
+
+        def slow_slot_job():
+            time.sleep(1.5)
+            slot_ran.append("slot a")
+
+        with redirect_stdout(io.StringIO()):
+            busy_a = app._submit_web_job(slow_slot_job, "http://127.0.0.1:4",
+                                         "meshtastic", "!0000001a", lambda _t: None)
+            wait_for(lambda: "http://127.0.0.1:4" in app._web_endpoint_busy, timeout=2.0)
+            phase_at_check = (app._web_endpoint_busy.get("http://127.0.0.1:4") or {}).get("phase")
+            busy_b = app._submit_web_job(lambda: slot_ran.append("slot b"), "http://127.0.0.1:4",
+                                         "meshtastic", "!0000001b", lambda _t: None)
+        check("a job holding its endpoint slot is not dispossessed by a second arrival",
+              busy_a is None and isinstance(busy_b, str) and "already running" in busy_b
+              and "slot b" not in slot_ran,
+              f"first={busy_a!r} second={busy_b!r} phase={phase_at_check} slot={slot_ran}")
+        wait_for(lambda: "slot a" in slot_ran, timeout=5.0)
 
         # ---- 9. the built-in AI command is answered off the receive thread ----
         # Slash commands route before every gate, so answering one inline stalls
@@ -373,7 +400,94 @@ def main():
               app.web_tools is not None and app.WEB_TOOLS_STATUS == "ready",
               app.WEB_TOOLS_STATUS)
 
-        total = 17
+        # ---- 11. startup validation must survive a hand-edited config ----
+        # A quoted boolean in the allow_* switches is the exact mistake this
+        # feature's validation exists for. The validator used to reference an
+        # undefined name, which did not warn: it raised NameError at import and
+        # the whole application refused to start.
+        log = io.StringIO()
+        crashed = None
+        with redirect_stdout(log):
+            try:
+                app._validate_web_tools_settings({"allow_dms": "false",
+                                                  "allow_channels": "true",
+                                                  "max_queue": "5", "bogus": 1})
+            except Exception as exc:  # noqa: BLE001
+                crashed = exc
+        out = log.getvalue()
+        check("quoted booleans in allow_* warn at startup instead of crashing",
+              crashed is None and "web_tools.allow_dms must be true or false; using true" in out
+              and "web_tools.allow_channels must be true or false; using false" in out,
+              f"crash={crashed!r} log={out.strip()[:200]!r}")
+        check("a bad max_queue warns with the number actually used, and unknown keys are named",
+              "web_tools.max_queue must be a whole number between 1 and 32; using 3" in out
+              and "unknown web_tools setting 'bogus'" in out,
+              f"log={out.strip()[:200]!r}")
+
+        # ---- 12. the worker pool keeps exactly one consumer ----
+        # Retire the current worker by handing the pool a new queue: the loop
+        # checks the queue it was given, so an obsolete worker exits instead of
+        # parking forever on a queue nothing feeds. Without that rule the pool can
+        # accumulate live consumers while the bookkeeping still says one.
+        cwd_jobs, cwd_worker = app._web_jobs, app._web_worker
+        cwd_started = app._web_worker_started
+        swap_t = time.monotonic()
+        app._web_jobs = queue_mod.Queue(maxsize=app._web_queue_maxsize())
+        retired = wait_for(lambda: cwd_worker is None or not cwd_worker.is_alive(), timeout=3.0)
+        took = time.monotonic() - swap_t
+        check("an obsolete worker retires on its own",
+              retired and took < 2.5, f"alive={cwd_worker is not None and cwd_worker.is_alive()} took={took:.2f}s")
+
+        # Any worker left from an earlier section must be gone before we count:
+        # a retired worker exits on its next poll, and counting during that window
+        # would blame the pool for a thread that is already on its way out.
+        app._web_jobs = queue_mod.Queue(maxsize=app._web_queue_maxsize())
+        wait_for(lambda: not [t for t in threading.enumerate()
+                              if t.name == "web-tools-worker" and t.is_alive()], timeout=3.0)
+
+        # Twelve messages arriving at once must not each decide "no live worker".
+        app._web_worker, app._web_worker_started = None, False
+        barrier = threading.Barrier(12)
+        errors = []
+
+        def grab_worker():
+            try:
+                barrier.wait(timeout=5)
+                app._ensure_web_worker()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        spawn_threads = [threading.Thread(target=grab_worker) for _ in range(12)]
+        for th in spawn_threads:
+            th.start()
+        for th in spawn_threads:
+            th.join(timeout=5)
+        live_workers = [t for t in threading.enumerate() if t.name == "web-tools-worker" and t.is_alive()]
+        check("twelve concurrent admissions start exactly one worker",
+              len(live_workers) == 1 and not errors,
+              f"live={len(live_workers)} errors={[str(e) for e in errors][:3]} "
+              f"names={sorted({t.name for t in threading.enumerate() if t.name.startswith('web-tools')})}")
+
+        # ---- 13. a full backlog must not wedge the feature shut ----
+        # With thread creation failing, jobs are refused and nothing is queued.
+        # The old order consulted the queue depth first, so after max_queue
+        # refusals every later request was told the feature was *busy* forever,
+        # even once threads could start again, and the stale entries sat there.
+        threading.Thread.start = _refusing_start
+        try:
+            for _ in range(6):
+                app._web_worker, app._web_worker_started = None, False
+                app._web_jobs = queue_mod.Queue(maxsize=app._web_queue_maxsize())
+                refused13 = app._submit_web_job(lambda: None, "http://127.0.0.1:9",
+                                                "meshtastic", "!00000016", lambda _t: None)
+        finally:
+            threading.Thread.start = real_start
+        check("a full backlog of stale entries reports unavailable, not busy, and stays empty",
+              refused13 is not None and "unavailable" in refused13.lower()
+              and app._web_jobs.qsize() == 0,
+              f"refused={refused13!r} qsize={app._web_jobs.qsize()}")
+
+        total = 25
         print(f"\n{total - len(failures)}/{total} checks passed")
         return 1 if failures else 0
     finally:

@@ -238,7 +238,7 @@ handled before it on the same thread.
 | `deadline_seconds` | 30 | Whole-request deadline, including model calls and searches. |
 | `per_sender_per_minute` | 2 | Admissions per radio sender per minute. |
 | `global_per_minute` | 12 | Admissions across the installation per minute. |
-| `max_queue` | 3 | Jobs allowed to wait (1 to 32; at least one, plus the one in flight). |
+| `max_queue` | 3 | Jobs allowed to wait (1 to 32; at least one, plus the one in flight). A written `0` is accepted and treated as 1 with a warning, because a zero-depth queue would silently disable a feature you have switched on. |
 | `backend` | `duckduckgo` | One named engine. `auto`/`all` are rejected: they would fan out to several engines at once. |
 | `region` | `us-en` | Search region passed to the engine. |
 
@@ -274,7 +274,8 @@ the work that follows.
   answer can arrive seconds after the question, and out of order with a later message
   from the same person. Only one search runs per model endpoint at a time and the
   backlog is capped by `max_queue`; when the backlog is full you get an apology
-  instead of a silent drop. Calls with no message context stay inline one-shot
+  instead of a silent drop, and it says the feature is unavailable rather than busy when
+  nothing is actually running, so a failed start cannot wedge it shut. Calls with no message context stay inline one-shot
   requests on the caller's own thread.
 - The answer is addressed to the message that asked for it. If the Meshtastic radio
   reconnects while a search is running, the queued answer is dropped with a log line
