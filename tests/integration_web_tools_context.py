@@ -233,7 +233,6 @@ def main():
             return real_start(self, *a, **kw)
 
         threading.Thread.start = failing_start
-        app._web_worker_started = False
         app._web_worker = None
         bodies.clear()
         sent.clear()
@@ -249,7 +248,7 @@ def main():
               "Could not start the web search worker" in log.getvalue())
         check("a worker that cannot start leaves no stranded job in the queue", drained)
         check("a failed worker start leaves no half-registered worker",
-              app._web_worker is None and app._web_worker_started is False)
+              app._web_worker is None)
 
         armed["on"] = False
         threading.Thread.start = real_start
@@ -259,6 +258,20 @@ def main():
         app.parse_incoming_text("how high is denver", "!00000010", True, 0, network="meshtastic")
         check("the next request works after a failed worker start",
               wait_for(lambda: len(sent) >= 1))
+
+        def drain_web_pool():
+            """Retire every web worker so the next submit is the one under test.
+
+            The spawn helper hands back an already live worker, so a consumer left
+            over from an earlier section both answers the job this section means to
+            refuse and runs it, and the result then depends on which section ran
+            last. Handing the pool a new queue is what an obsolete worker notices,
+            and the queue is empty at each point this is called.
+            """
+            app._web_jobs = queue_mod.Queue(maxsize=app._web_queue_maxsize())
+            return wait_for(lambda: not [t for t in threading.enumerate()
+                                         if t.name == "web-tools-worker"
+                                         and t.is_alive()], timeout=3.0)
 
         # ---- 8. a withdrawn job must not disturb anybody else's ----
         # The window being produced is a worker that dies between the start check
@@ -275,14 +288,17 @@ def main():
             return dead
 
         app._start_web_worker_locked = dead_worker_launcher
+        pool_quiet8 = drain_web_pool()
+        app._web_worker = None
         with redirect_stdout(io.StringIO()):
             refused8 = app._submit_web_job(lambda: ran.append("withdrawn"), "http://127.0.0.1:1",
                                            "meshtastic", "!00000011", lambda _t: None)
         app._start_web_worker_locked = real_launcher
         jobs8 = app._web_jobs
         check("a job whose worker died is refused and withdrawn",
-              isinstance(refused8, str) and "unavailable" in refused8.lower() and ran == [],
-              f"refused={refused8!r} ran={ran}")
+              pool_quiet8 and isinstance(refused8, str) and "unavailable" in refused8.lower()
+              and ran == [],
+              f"quiet={pool_quiet8} refused={refused8!r} ran={ran}")
         check("a withdrawn job leaves its endpoint free rather than busy forever",
               "http://127.0.0.1:1" not in app._web_endpoint_busy,
               str(sorted(app._web_endpoint_busy)))
@@ -293,7 +309,7 @@ def main():
         drained = wait_for(lambda: "accepted" in ran and jobs8.qsize() == 0
                            and jobs8.unfinished_tasks == 0)
         check("the next worker skips the inert entry and runs the surviving job",
-              drained and app._web_worker_started is True,
+              drained and app._web_worker is not None and app._web_worker.is_alive(),
               f"ran={ran} inert={inert_left} qsize={jobs8.qsize()} "
               f"unfinished={jobs8.unfinished_tasks}")
 
@@ -333,6 +349,64 @@ def main():
               and "slot b" not in slot_ran,
               f"first={busy_a!r} second={busy_b!r} phase={phase_at_check} slot={slot_ran}")
         wait_for(lambda: "slot a" in slot_ran, timeout=5.0)
+
+        # The release of an endpoint slot has to be by identity. A wrapper that is
+        # already running is not listening for cancellation any more, so if the
+        # bookkeeping for that endpoint is handed to another job while it is still
+        # in flight, the wrapper's finally block must not take that new slot away:
+        # popping by endpoint key alone would free the live job's slot and let a
+        # second search start against the same model endpoint.
+        #
+        # Reachability note, so the check is not over-claimed: while a wrapper is
+        # running, the reclaim rule above deliberately refuses to touch the slot
+        # (phase is "running"), so the only way a wrapper finishes behind a new
+        # owner is a worker that dies between taking the job off the queue and
+        # running it. That is not something this harness can make the product do
+        # without editing the product, so the interleaving is built directly and
+        # the invariant under test is the release, not the reclaim.
+        theft2 = []
+        park = threading.Event()
+
+        def parked_launcher(jobs_arg):
+            # A worker that is alive but never polls: the live job has to stay
+            # queued while we look at what the stale wrapper released.
+            t = threading.Thread(target=lambda: park.wait(10), name="web-tools-worker")
+            t.start()
+            return t
+
+        drained_here = drain_web_pool()
+        real_launcher2 = app._start_web_worker_locked
+        app._start_web_worker_locked = parked_launcher
+        app._web_worker = None
+        stolen_key = "http://127.0.0.1:5"
+        app._web_endpoint_busy.pop(stolen_key, None)
+        with redirect_stdout(io.StringIO()):
+            first = app._submit_web_job(lambda: theft2.append("stale ran"), stolen_key,
+                                        "meshtastic", "!0000001c", lambda _t: None)
+            stale_wrapper = app._web_jobs.get()        # a worker has taken this job
+            # ... and that worker is gone before the wrapper ran, so the endpoint
+            # is handed to the next arrival instead.
+            stale_state = app._web_endpoint_busy.pop(stolen_key)
+            live_state = dict(stale_state)
+            live_state["phase"] = "queued"
+            app._web_endpoint_busy[stolen_key] = live_state
+            stale_wrapper()                            # the old job finishes late
+            held_after = app._web_endpoint_busy.get(stolen_key)
+            phase_after = (held_after or {}).get("phase")
+            # What a lost slot would cost: a second search admitted for an endpoint
+            # that already has one in flight.
+            third = app._submit_web_job(lambda: theft2.append("theft ran"), stolen_key,
+                                        "meshtastic", "!0000001d", lambda _t: None)
+        app._start_web_worker_locked = real_launcher2
+        park.set()
+        check("a stale job finishing late cannot release somebody else's slot",
+              drained_here and first is None and stale_state is not None
+              and live_state is not None and held_after is live_state
+              and phase_after == "queued"
+              and isinstance(third, str) and "already running" in third
+              and theft2 == ["stale ran"],
+              f"drained={drained_here} first={first!r} third={third!r} "
+              f"held_is_live={held_after is live_state} phase={phase_after} theft={theft2}")
 
         # ---- 9. the built-in AI command is answered off the receive thread ----
         # Slash commands route before every gate, so answering one inline stalls
@@ -401,6 +475,7 @@ def main():
               app.WEB_TOOLS_STATUS)
 
         # ---- 11. startup validation must survive a hand-edited config ----
+        original_web_cfg = dict(app.WEB_TOOLS_CONFIG or {})
         # A quoted boolean in the allow_* switches is the exact mistake this
         # feature's validation exists for. The validator used to reference an
         # undefined name, which did not warn: it raised NameError at import and
@@ -420,9 +495,40 @@ def main():
               and "web_tools.allow_channels must be true or false; using false" in out,
               f"crash={crashed!r} log={out.strip()[:200]!r}")
         check("a bad max_queue warns with the number actually used, and unknown keys are named",
-              "web_tools.max_queue must be a whole number between 1 and 32; using 3" in out
+              "web_tools.max_queue must be a whole number between 1 and 32; using 5" in out
               and "unknown web_tools setting 'bogus'" in out,
               f"log={out.strip()[:200]!r}")
+
+        # The warning is only worth printing if it names the depth the queue will
+        # really have, so both are asserted from the same value: a quoted "5" runs
+        # at 5, a 0 runs at the floor, and an oversize value runs at the ceiling.
+        depth_log = []
+        depth_ok = True
+        for written, expect in (("5", 5), (0, 1), (100, 32), ("nonsense", 3)):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                app._validate_web_tools_settings({"max_queue": written})
+            app.WEB_TOOLS_CONFIG = {"max_queue": written}
+            got = app._web_queue_maxsize()
+            depth_log.append(f"{written!r}->warn:{'using %d.' % expect in buf.getvalue()},"
+                             f"queue:{got}")
+            depth_ok = depth_ok and got == expect and f"using {expect}." in buf.getvalue()
+        app.WEB_TOOLS_CONFIG = dict(original_web_cfg)
+        check("the max_queue warning and the queue depth agree", depth_ok, " ".join(depth_log))
+        # The ceiling is behaviour, not prose: an oversize depth must be clamped
+        # where the queue is built, or a config typo turns into an unbounded
+        # backlog of radio replies.
+        bounds_log = []
+        bounds_ok = True
+        for written, expect in ((100, 32), (-5, 1), (0, 1), (33, 32), (7, 7)):
+            app.WEB_TOOLS_CONFIG = {"max_queue": written}
+            got = app._web_queue_maxsize()
+            built = queue_mod.Queue(maxsize=got).maxsize
+            bounds_log.append(f"{written}->{got}")
+            bounds_ok = bounds_ok and got == expect and built == expect
+        app.WEB_TOOLS_CONFIG = dict(original_web_cfg)
+        check("the documented max_queue bounds are enforced where the queue is built",
+              bounds_ok, " ".join(bounds_log))
 
         # ---- 12. the worker pool keeps exactly one consumer ----
         # Retire the current worker by handing the pool a new queue: the loop
@@ -430,7 +536,6 @@ def main():
         # parking forever on a queue nothing feeds. Without that rule the pool can
         # accumulate live consumers while the bookkeeping still says one.
         cwd_jobs, cwd_worker = app._web_jobs, app._web_worker
-        cwd_started = app._web_worker_started
         swap_t = time.monotonic()
         app._web_jobs = queue_mod.Queue(maxsize=app._web_queue_maxsize())
         retired = wait_for(lambda: cwd_worker is None or not cwd_worker.is_alive(), timeout=3.0)
@@ -446,7 +551,7 @@ def main():
                               if t.name == "web-tools-worker" and t.is_alive()], timeout=3.0)
 
         # Twelve messages arriving at once must not each decide "no live worker".
-        app._web_worker, app._web_worker_started = None, False
+        app._web_worker = None
         barrier = threading.Barrier(12)
         errors = []
 
@@ -487,7 +592,7 @@ def main():
               and app._web_jobs.qsize() == 0,
               f"refused={refused13!r} qsize={app._web_jobs.qsize()}")
 
-        total = 25
+        total = 28
         print(f"\n{total - len(failures)}/{total} checks passed")
         return 1 if failures else 0
     finally:
