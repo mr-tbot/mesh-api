@@ -391,11 +391,14 @@ optional search package (`pip install "ddgs>=9.16.0"`), because a search is an
 outbound request from the machine that runs your radios.
 
 - Only OpenAI-compatible endpoints participate: `grok`, `openrouter`, `groq`,
-  `deepseek`, `mistral`, `openai_compatible`, and named endpoints you list in
-  `web_tools.endpoints`. Named, custom, extension and Home Assistant routes keep their
-  existing one-shot request.
-- Direct messages only unless you set `allow_channels`; calls with no known sender
-  (MCP, Telegram convenience commands, the WebUI) never get tools.
+  `deepseek`, `mistral`, `openai_compatible`, and any named endpoint you list in
+  `web_tools.endpoints`. LM Studio, the built-in `openai` route, Ollama, Claude,
+  Gemini, extension and Home Assistant routes keep their existing one-shot request.
+- Direct messages only unless you set `allow_channels` (a real `true`/`false`, not the
+  string `"false"`). Calls with no message context (MCP, Telegram convenience commands,
+  the WebUI) never get tools, and never borrow the routing of an earlier message.
+- A searched answer is delivered back to the message that asked for it; if the radio
+  reconnects while the search runs, that answer is dropped rather than resent.
 - Per-request budgets cap model calls (at most 3), search calls (2), search text
   (3,200 characters) and total time (30 seconds); rate limits cap requests per sender
   and per minute. Searched text is passed as data, is not stored, and is not replayed

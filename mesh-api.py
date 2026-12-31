@@ -29,6 +29,7 @@ import errno
 import collections
 import filecmp
 import inspect
+from dataclasses import dataclass
 from twilio.rest import Client  # for Twilio SMS support
 from unidecode import unidecode   # Added unidecode import for Ollama text normalization
 from google.protobuf.message import DecodeError
@@ -843,6 +844,11 @@ def restore_secrets(new, old):
 
 messages = []
 interface = None
+# Bumped every time the Meshtastic interface object is replaced (a reconnect).
+# A reply that was queued before the reconnect carries the generation it was
+# asked on; sending it through the new object would answer a message nobody sent
+# any more, so the delivery step refuses on a mismatch.
+mesh_interface_send_gen = 0
 # v0.7.2.2: real-time mesh traffic monitor. Each event is (epoch_seconds, network,
 # direction) where direction is "rx" or "tx". Bounded ring buffer (~last hour at a
 # busy mesh's packet rate). v0.7.2.3: rx now counts *all* received packets, not just
@@ -1572,28 +1578,61 @@ def _ai_request_payload(model, messages, base_url=""):
     }
 
 
-def _ai_post(url, headers, payload, timeout, provider_name):
-    """One POST to a chat/completions endpoint. Returns (status, parsed body or None).
+class _AIResponse:
+    """A chat/completions reply kept in both forms the callers need.
 
-    The web-tools loop needs the raw body because a tool call lives in
-    ``choices[0].message.tool_calls``, which the text-only path discards.
+    ``parsed`` is the decoded body, or None when the body is not JSON. ``text`` is
+    the body exactly as the server sent it. Both matter: the tool loop reads
+    ``choices[0].message.tool_calls`` out of ``parsed``, while the error log has
+    always printed ``text``. Printing the re-parsed form instead turns the
+    provider's own words into a Python repr, which is how a JSON error body
+    reaches an operator reading the log.
+
+    Parsing is deliberately not wrapped in the callers' exception handler: the
+    text-only sender has always reported a body it cannot read as a failed
+    request, and that is the contract MCP, Telegram, MeshCore and the channel
+    agents already rely on.
     """
+
+    __slots__ = ("parsed", "text")
+
+    def __init__(self, parsed, text):
+        self.parsed = parsed
+        self.text = text
+
+
+def _ai_parse_response(r):
     try:
-        r = requests.post(url, headers=headers, json=payload, timeout=timeout)
-        try:
-            body = r.json()
-        except ValueError:
-            body = None
-        return r.status_code, body
-    except Exception as e:
-        print(f"⚠️ {provider_name} request failed: {e}")
-        return 0, None
+        return _AIResponse(r.json(), r.text)
+    except ValueError:
+        return _AIResponse(None, r.text)
 
 
-def _ai_text(body, provider_name):
-    """Pull the reply text out of a chat/completions body, as the sender always has."""
-    if not isinstance(body, dict):
-        return None
+def _ai_post(url, headers, payload, timeout, provider_name, allow_redirects=True):
+    """One POST to a chat/completions endpoint. Returns (status, _AIResponse).
+
+    The web-tools loop needs the parsed body because a tool call lives in
+    ``choices[0].message.tool_calls``, which the text-only path discards, and the
+    sender needs the untouched text for its error line. Exceptions are the
+    caller's to report: the text-only sender prints one "request failed" line,
+    and the tool loop treats a failure as an unknown outcome without forwarding a
+    third-party message.
+
+    ``allow_redirects=False`` is for the tool loop: a redirect would move the
+    same API key and body to a host the operator never configured. The plain
+    sender keeps the requests default so existing behaviour is untouched.
+    """
+    r = requests.post(url, headers=headers, json=payload, timeout=timeout,
+                      allow_redirects=allow_redirects)
+    return r.status_code, _ai_parse_response(r)
+
+
+def _ai_extract_text(body):
+    """Pull the reply text out of a chat/completions body exactly as the sender does.
+
+    Malformed bodies raise here, and the text-only sender has always caught that
+    as a failed request. The loop calls it only after checking the shape.
+    """
     content = (
         body.get("choices", [{}])[0]
           .get("message", {})
@@ -1601,6 +1640,25 @@ def _ai_text(body, provider_name):
     )
     content = sanitize_model_output(content)
     return content[:MAX_RESPONSE_LENGTH]
+
+
+def _ai_request_text(url, headers, payload, timeout, provider_name):
+    """The text-only request: same body, same diagnostics, same return contract.
+
+    ``_ai_extract_text`` raising on a body it cannot read is caught here, exactly
+    as the inline request handling always caught it, so a malformed success
+    response still returns None with one "request failed" line.
+    """
+    try:
+        status, response = _ai_post(url, headers, payload, timeout, provider_name)
+        if status != 200:
+            print(f"⚠️ {provider_name} error: {status} => {response.text}")
+            return None
+        dprint(f"{provider_name} raw => {response.parsed}")
+        return _ai_extract_text(response.parsed)
+    except Exception as e:
+        print(f"⚠️ {provider_name} request failed: {e}")
+        return None
 
 
 def _ai_base_url(base_url):
@@ -1637,13 +1695,8 @@ def _send_to_openai_compatible(user_message, provider_name, api_key, base_url, m
         )
     messages.append({"role": "user", "content": user_message})
     payload = _ai_request_payload(model, messages, base_url)
-    status, body = _ai_post(_ai_base_url(base_url), _ai_headers(api_key), payload, timeout,
+    return _ai_request_text(_ai_base_url(base_url), _ai_headers(api_key), payload, timeout,
                             provider_name)
-    if status != 200:
-        print(f"⚠️ {provider_name} error: {status} => {(body or {}) if isinstance(body, dict) else ''}")
-        return None
-    dprint(f"{provider_name} raw => {body}")
-    return _ai_text(body, provider_name)
 
 def send_to_grok(user_message, history=None):
     return _send_to_openai_compatible(
@@ -1861,45 +1914,73 @@ def _ext_ai_response(ext, prompt, sender_id=None):
 web_tools = None
 WEB_TOOLS_STATUS = "disabled"
 _web_jobs = None
+_web_worker = None
 _web_worker_started = False
 _web_pool_lock = threading.Lock()
 _web_endpoint_busy = set()
 
 
-class _WebToolsCtx:
-    """Per-request routing facts the tool gate needs but get_ai_response lacks.
+@dataclass(frozen=True)
+class _MessageCtx:
+    """Everything about the message that triggered this AI request.
 
-    A slash command handler returns a string, so a web-enabled DM has to be
-    answered from a worker thread instead; pending_reply carries that handoff
-    back to parse_incoming_text.
+    Passed explicitly down the call chain rather than kept in thread-local state.
+    Thread-local state cannot do this job: the Meshtastic receive callback runs
+    inline on one thread for every message, so a context set for one DM stays
+    readable by the next unrelated call on that same thread (an MCP query, a
+    Telegram command, a slash command that reaches the model before any gate). A
+    context-free caller would then inherit the previous sender's private
+    conversation and, here, that caller's right to trigger a web search.
+
+    It is frozen and captured at submit time because a searched answer is
+    delivered later, from a worker thread: the reply must go where the asking
+    message came from, including after a radio reconnect replaced the interface
+    object under it.
     """
-    def __init__(self):
-        self.routing = {}
-        self.pending_reply = None
+
+    network: str = "meshtastic"
+    sender_id: str = None
+    is_direct: bool = None
+    channel_idx: int = None
+    reply_to_ts: int = None
+    reply_target: dict = None
+    send_gen: int = None
 
 
-_request_ctx = threading.local()
+def _reply_target_for(network, sender_id, is_direct, channel_idx):
+    """The MeshCore reply handle dispatch_response() expects, built at ask time."""
+    if network not in ("meshcore", "both") or not isinstance(sender_id, str):
+        return None
+    if is_direct and sender_id.startswith("!mc-"):
+        return {"kind": "dm", "key": sender_id.replace("!mc-", "")}
+    if not is_direct:
+        return {"kind": "channel", "channel": int(channel_idx or 0)}
+    return None
 
 
-def _ctx():
-    ctx = getattr(_request_ctx, "routing_ctx", None)
-    if ctx is None:
-        ctx = _WebToolsCtx()
-        _request_ctx.routing_ctx = ctx
-    return ctx
+def _deliver_ai_reply(ctx, text):
+    """Send one AI answer the same way route_and_respond would, from any thread.
 
-
-def _deliver_ai_reply(text, network, sender_id, is_direct, channel_idx,
-                      reply_to_ts=None, reply_target=None):
-    """Send one AI answer the same way route_and_respond would, from any thread."""
+    Takes the captured context, not live globals, so a late answer cannot land on
+    a channel that was not asked about or on an interface that no longer exists.
+    """
     if not text:
         return
+    network, sender_id = ctx.network, ctx.sender_id
+    is_direct, channel_idx = ctx.is_direct, ctx.channel_idx
+    if (network in ("meshtastic", "both")
+            and ctx.send_gen != mesh_interface_send_gen):
+        print("⚠️ Dropping a queued AI reply: the Meshtastic radio reconnected "
+              "while the request was running.")
+        network = "meshcore" if network == "both" else None
+        if network is None:
+            return
     try:
         if network == "meshtastic":
             info_print("[Info] Wait 10s before responding to reduce collisions.")
             time.sleep(10)
         ai_out = add_ai_prefix(text)
-        log_message(AI_NODE_NAME, ai_out, reply_to=reply_to_ts, network=network)
+        log_message(AI_NODE_NAME, ai_out, reply_to=ctx.reply_to_ts, network=network)
         if (network == "meshtastic" and ENABLE_DISCORD and DISCORD_SEND_AI
                 and DISCORD_INBOUND_CHANNEL_INDEX is not None
                 and channel_idx == DISCORD_INBOUND_CHANNEL_INDEX):
@@ -1915,7 +1996,7 @@ def _deliver_ai_reply(text, network, sender_id, is_direct, channel_idx,
                 })
             except Exception as e:
                 dprint(f"Extension send_message error: {e}")
-        dispatch_response(network, ai_out, is_direct, sender_id, channel_idx, reply_target)
+        dispatch_response(network, ai_out, is_direct, sender_id, channel_idx, ctx.reply_target)
     except Exception as e:
         print(f"⚠️ Web tools reply failed: {e}")
 
@@ -1942,7 +2023,11 @@ def _setup_web_tools():
     try:
         kwargs = {k: v for k, v in cfg.items() if k in WebToolsConfig.__dataclass_fields__}
         kwargs["enabled"] = True
-        web_tools = WebTools(WebToolsConfig(**kwargs))
+        # The plain sender always runs the model text through
+        # sanitize_model_output() and truncates to MAX_RESPONSE_LENGTH. Passing
+        # the same sanitizer keeps a searched answer shaped like every other
+        # answer instead of putting raw model output on the air.
+        web_tools = WebTools(WebToolsConfig(**kwargs), sanitize=sanitize_model_output)
     except (TypeError, ValueError) as e:
         WEB_TOOLS_STATUS = "invalid config"
         print(f"⚠️ Ignoring web_tools config: {e}")
@@ -1960,7 +2045,7 @@ if WEB_TOOLS_CONFIG:
 _setup_web_tools()
 
 
-def _web_tools_endpoint_supports(endpoint, provider, allow_tools):
+def _web_tools_endpoint_supports(endpoint, provider, allow_tools, ctx):
     """Return (base_url, api_key, model, timeout) when this route can do tool calls.
 
     Only routes that go through the OpenAI-compatible chat/completions helper are
@@ -1971,19 +2056,17 @@ def _web_tools_endpoint_supports(endpoint, provider, allow_tools):
     """
     if not allow_tools or web_tools is None or not web_tools.config.enabled:
         return None
-    if not _web_tools_scope_allows():
+    if not _web_tools_scope_allows(ctx):
         return None
     cfg = WEB_TOOLS_CONFIG if isinstance(WEB_TOOLS_CONFIG, dict) else {}
     named = cfg.get("endpoints", [])
     named = [str(x).strip().lower() for x in named] if isinstance(named, list) else []
     if endpoint:
-        ep = AI_ENDPOINTS.get(endpoint) if isinstance(AI_ENDPOINTS, dict) else None
-        if not isinstance(ep, dict):
+        if endpoint.lower() not in named:
             return None
-        if str(ep.get("type") or "openai_compatible").lower() not in ("openai_compatible", "hermes"):
-            return None
-        if (endpoint or "").lower() not in named:
-            return None
+        # send_to_named_endpoint() drives every named endpoint through the same
+        # chat/completions builder whatever its "type" says (the type only picks
+        # a default URL), so tool support follows the code path, not the label.
         return _named_endpoint_route(endpoint)
     prov = (provider or AI_PROVIDER or "").lower()
     if prov not in _WEB_TOOLS_PROVIDER_FAMILIES:
@@ -1997,31 +2080,48 @@ def _web_tools_endpoint_supports(endpoint, provider, allow_tools):
     return _WEB_TOOLS_PROVIDER_ROUTES[prov]() if prov in _WEB_TOOLS_PROVIDER_ROUTES else None
 
 
-def _web_tools_scope_allows():
+def _web_tools_config_flag(name, default):
+    """Read a web_tools boolean strictly.
+
+    A string in JSON is not a boolean, and bool("false") is True: an operator who
+    writes "allow_channels": "false" means off and must get off. Anything that is
+    not a real bool falls back to the documented default with a warning, so the
+    mistake is visible instead of silently widening who can trigger a search.
+    """
+    value = WEB_TOOLS_CONFIG.get(name, default)
+    if isinstance(value, bool):
+        return value
+    print(f"⚠️ web_tools.{name} must be true or false; using {default}.")
+    return default
+
+
+def _web_tools_scope_allows(ctx):
     """Web search answers DMs by default; channels are a separate opt-in.
 
     A channel reply is heard by everyone on it, so a search a single user asked
-    for should not be turned on by an unrelated operator default. Channel 0
-    (LongFast) stays out even when channels are enabled, matching the existing
-    AI_RESPOND_ON_LONGFAST gate. A caller with no routing context at all (MCP,
-    Telegram, WebUI) gets no tools, which is also the safe answer.
+    for should not be turned on by an unrelated operator default. Meshtastic
+    channel 0 (LongFast) stays out even when channels are enabled, matching the
+    existing AI_RESPOND_ON_LONGFAST gate; MeshCore channel 0 is its own "Public"
+    channel and follows the ordinary channel rule, as everywhere else in the
+    router. A caller with no message context at all (MCP, Telegram, WebUI) gets
+    no tools, which is also the safe answer.
     """
-    routing = _ctx().routing
-    sender = routing.get("sender_id")
-    if not routing or not isinstance(sender, str) or not sender or sender == "Unknown":
+    if ctx is None:
         return False
-    if routing.get("is_direct") or "is_direct" not in routing:
-        # No routing context (the AI command reached the model before the gate,
-        # or a caller set up its own) still means a recognised sender, and DM is
-        # the only scope where an unknown context can be treated as private.
-        return bool(WEB_TOOLS_CONFIG.get("allow_dms", True))
-    if not bool(WEB_TOOLS_CONFIG.get("allow_channels", False)):
+    sender = ctx.sender_id
+    if not isinstance(sender, str) or not sender or sender == "Unknown":
         return False
-    return routing.get("channel_idx") != 0
+    if ctx.is_direct:
+        return _web_tools_config_flag("allow_dms", True)
+    if not _web_tools_config_flag("allow_channels", False):
+        return False
+    return not (ctx.network == "meshtastic" and ctx.channel_idx == 0)
 
 
 def _complete_with_web_tools(prompt, route, provider_label, timeout,
                              allow_tools, network, sender_id, usage_out=None):
+    # network/sender_id are here for the admission counters only; the routing
+    # decision was already made from the immutable _MessageCtx by the caller.
     """Send this request through web_tools.complete().
 
     web_tools.complete() passes a no-tools payload straight to post(), so with
@@ -2029,6 +2129,11 @@ def _complete_with_web_tools(prompt, route, provider_label, timeout,
     same text-or-None contract as the plain sender.
     """
     base_url, api_key, model, route_timeout = route
+    if not api_key:
+        # The plain sender refuses without a key; a tool round must not be the
+        # path that skips that guard and sends an unauthenticated POST.
+        print(f"⚠️ No {provider_label} API key provided.")
+        return None
     eff_timeout = timeout if timeout else route_timeout
     payload = _ai_request_payload(model, [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -2038,32 +2143,91 @@ def _complete_with_web_tools(prompt, route, provider_label, timeout,
 
     def post(_payload, *, timeout=None):
         # complete() passes a per-call timeout that never exceeds the request
-        # timeout, so the plain POST keeps the endpoint's own limit.
-        return _ai_post(url, headers, _payload, eff_timeout, provider_label)
+        # timeout, so the plain POST keeps the endpoint's own limit. Redirects are
+        # refused here (the plain sender keeps its existing behaviour): following
+        # one would hand the same bearer token to a host the operator never
+        # configured, and a search round can already be steered by page content.
+        return _ai_post(url, headers, _payload, eff_timeout, provider_label,
+                        allow_redirects=False)
 
     return web_tools.complete(payload, post, timeout=eff_timeout,
                               allow_tools=allow_tools, network=network,
                               sender_id=sender_id, usage=usage_out)
 
 
-def _ensure_web_worker():
-    global _web_worker_started
-    if _web_jobs is None:
-        return
+def _web_queue_maxsize():
+    """Queue depth from config, clamped, and never zero.
+
+    A zero-depth queue cannot hold a job at all, so every request would come back
+    "busy"; the clamp floor is one queued job plus the one in flight.
+    """
+    cfg = WEB_TOOLS_CONFIG if isinstance(WEB_TOOLS_CONFIG, dict) else {}
+    try:
+        value = int(cfg.get("max_queue", 3))
+    except (TypeError, ValueError):
+        value = 3
+    return max(1, min(value, 32))
+
+
+def _web_queue():
+    """Create the job queue on first use, under the pool lock.
+
+    Two inbound DMs can arrive on different threads (MeshCore starts one worker
+    per message), so the check-and-create has to be atomic or two unbounded
+    queues can be built and each admit its own flood.
+    """
+    global _web_jobs
     with _web_pool_lock:
-        if _web_worker_started:
-            return
+        if _web_jobs is None:
+            _web_jobs = queue.Queue(maxsize=_web_queue_maxsize())
+        return _web_jobs
+
+
+def _ensure_web_worker():
+    """Return the live worker thread, starting one when needed.
+
+    The start flag is only set once a thread has actually started, so a failed
+    start (a thread limit on a small box) leaves the next request able to try
+    again instead of stranding a queued job forever. A worker that died is
+    replaced, so one bad reply cannot silence the feature.
+
+    Returns the thread that is now live, or None when no worker is available.
+    Callers must not accept work when they get None.
+    """
+    global _web_worker, _web_worker_started
+    jobs = _web_queue()
+    with _web_pool_lock:
+        worker = _web_worker
+        if worker is not None and worker.is_alive():
+            _web_worker_started = True
+            return worker
+        _web_worker_started = False
+    candidate = threading.Thread(target=_web_worker_loop, name="web-tools-worker", daemon=True)
+    try:
+        candidate.start()
+    except (RuntimeError, OSError) as e:
+        print(f"⚠️ Could not start the web search worker: {e}")
+        with _web_pool_lock:
+            _web_worker_started = False
+            if _web_worker is not None and _web_worker.is_alive():
+                return _web_worker
+        return None
+    with _web_pool_lock:
+        _web_worker = candidate
         _web_worker_started = True
-    threading.Thread(target=_web_worker_loop, name="web-tools-worker", daemon=True).start()
+    return candidate
 
 
 def _web_worker_loop():
+    jobs = _web_queue()
     while True:
-        job = _web_jobs.get()
+        job = jobs.get()
         try:
             job()
         except Exception as e:
             print(f"⚠️ Web tools job failed: {e}")
+        finally:
+            jobs.task_done()
 
 
 def _submit_web_job(job, endpoint_key, network, sender_id, reply):
@@ -2072,23 +2236,13 @@ def _submit_web_job(job, endpoint_key, network, sender_id, reply):
     A search round can take a couple of model calls plus a search; the Meshtastic
     receive callback runs inline, so blocking it there stalls all inbound
     messages. One in-flight job per endpoint and a bounded queue keep the cost
-    visible instead of letting a flood of DMs fan out.
+    visible instead of letting a flood of DMs fan out. Admission (busy checks and
+    the enqueue) happens under one lock, and a job is never accepted unless a live
+    worker exists to run it.
     """
-    global _web_jobs, _web_worker_started
-    if _web_jobs is None:
-        cfg = WEB_TOOLS_CONFIG if isinstance(WEB_TOOLS_CONFIG, dict) else {}
-        try:
-            maxsize = max(0, min(int(cfg.get("max_queue", 3)), 32))
-        except (TypeError, ValueError):
-            maxsize = 3
-        _web_jobs = queue.Queue(maxsize=maxsize)
-    _ensure_web_worker()
-    with _web_pool_lock:
-        if endpoint_key in _web_endpoint_busy:
-            return "Web search is already running for this endpoint; try again in a moment."
-        if _web_jobs.full():
-            return "Web search is busy right now; try again in a moment."
-        _web_endpoint_busy.add(endpoint_key)
+    jobs = _web_queue()
+    if jobs is None:
+        return "Web search is unavailable right now."
 
     def wrapper():
         try:
@@ -2099,12 +2253,24 @@ def _submit_web_job(job, endpoint_key, network, sender_id, reply):
             with _web_pool_lock:
                 _web_endpoint_busy.discard(endpoint_key)
 
-    try:
-        _web_jobs.put(wrapper)
-    except queue.Full:  # queue filled between the check and the put
+    with _web_pool_lock:
+        if endpoint_key in _web_endpoint_busy:
+            return "Web search is already running for this endpoint; try again in a moment."
+        try:
+            jobs.put_nowait(wrapper)
+        except queue.Full:
+            return "Web search is busy right now; try again in a moment."
+        _web_endpoint_busy.add(endpoint_key)
+    if _ensure_web_worker() is None:
+        # No worker is live: the job would sit in the queue forever, so refuse it
+        # and hand the caller a message instead of silence.
         with _web_pool_lock:
+            try:
+                jobs.get_nowait()
+            except queue.Empty:
+                pass
             _web_endpoint_busy.discard(endpoint_key)
-        return "Web search is busy right now; try again in a moment."
+        return "Web search is unavailable right now."
     return None
 
 
@@ -2113,7 +2279,7 @@ def _submit_web_job(job, endpoint_key, network, sender_id, reply):
 WEB_TOOLS_ASYNC = object()
 
 
-def _ai_for_message(prompt, sender_id, network, allow_tools=False):
+def _ai_for_message(prompt, sender_id, network, allow_tools=False, ctx=None):
     """Answer a chat message from a radio user.
 
     Unlike the other get_ai_response callers this one knows the asking node, so
@@ -2122,20 +2288,17 @@ def _ai_for_message(prompt, sender_id, network, allow_tools=False):
     plus a search, and the Meshtastic pubsub callback runs inline.
     """
     if not allow_tools:
-        return get_ai_response(prompt, sender_id=sender_id, network=network)
-    route = _web_tools_endpoint_supports(None, None, True)
+        return get_ai_response(prompt, sender_id=sender_id, network=network, ctx=ctx)
+    route = _web_tools_endpoint_supports(None, None, True, ctx)
     if route is None:
-        return get_ai_response(prompt, sender_id=sender_id, network=network)
-    routing = _ctx().routing
+        return get_ai_response(prompt, sender_id=sender_id, network=network, ctx=ctx)
 
     def job():
         return _complete_with_web_tools(prompt, route, (AI_PROVIDER or "ai"), None,
                                         True, network, sender_id)
 
     def reply(text):
-        _deliver_ai_reply(text or "🤖 [No AI response]", network, sender_id,
-                          routing.get("is_direct"), routing.get("channel_idx"),
-                          routing.get("reply_to_ts"), routing.get("reply_target"))
+        _deliver_ai_reply(ctx, text or "🤖 [No AI response]")
 
     busy = _submit_web_job(job, route[0], network, sender_id, reply)
     if busy:
@@ -2143,8 +2306,34 @@ def _ai_for_message(prompt, sender_id, network, allow_tools=False):
     return WEB_TOOLS_ASYNC
 
 
+def _ai_for_channel_agent(prompt, sender_id, ctx, provider=None, endpoint=None):
+    """Answer a channel-agent request, off the receive thread when it searches.
+
+    A searched answer needs two model calls plus a search. The only way an
+    eligible endpoint is reached is through the bounded worker, so no radio
+    inbound path can block on it and every search passes the same busy and
+    admission checks.
+    """
+    route = _web_tools_endpoint_supports(endpoint, provider, ctx is not None, ctx)
+    if route is None:
+        return get_ai_response(prompt, provider=provider, endpoint=endpoint,
+                               sender_id=sender_id, ctx=ctx)
+
+    def job():
+        return _complete_with_web_tools(prompt, route, endpoint or provider or (AI_PROVIDER or "ai"),
+                                        None, True, ctx.network, sender_id)
+
+    def reply(answer):
+        _deliver_ai_reply(ctx, answer or "🤖 [No AI response]")
+
+    busy = _submit_web_job(job, route[0], ctx.network, sender_id, reply)
+    if busy:
+        return busy
+    return WEB_TOOLS_ASYNC
+
+
 def get_ai_response(prompt, provider=None, endpoint=None, sender_id=None,
-                    allow_tools=False, network=None, timeout=None):
+                    allow_tools=False, network=None, timeout=None, ctx=None):
     """Get an AI response. ``provider`` overrides the global AI_PROVIDER so a
     channel agent can pin a specific provider (e.g. hermes) per channel.
     ``endpoint`` routes to a user-defined named AI endpoint instead (v0.7.3.1).
@@ -2152,8 +2341,13 @@ def get_ai_response(prompt, provider=None, endpoint=None, sender_id=None,
     such as Home Assistant keep one conversation per sender (#61).
     ``allow_tools`` opts this one request in to web_search tool calling; it only
     takes effect when the operator has also turned on web_tools.enabled and the
-    resolved endpoint is listed as eligible (see web_tools.endpoints)."""
-    route = _web_tools_endpoint_supports(endpoint, provider, allow_tools)
+    resolved endpoint is listed as eligible (see web_tools.endpoints).
+    ``ctx`` is the immutable _MessageCtx for the message that triggered the call.
+    Tool calling requires it: a caller that cannot say which message, sender and
+    scope it is answering gets no tools, so MCP, Telegram and WebUI entry points
+    keep the plain one-shot request whatever the routing happened to look like
+    earlier on the same thread."""
+    route = _web_tools_endpoint_supports(endpoint, provider, allow_tools, ctx)
     if route is not None and allow_tools:
         return _complete_with_web_tools(prompt, route,
                                         endpoint or (provider or AI_PROVIDER or "ai"),
@@ -2348,7 +2542,7 @@ def get_channel_agent(channel_idx):
     return None
 
 
-def route_channel_agent(text, channel_idx, sender_id):
+def route_channel_agent(text, channel_idx, sender_id, ctx=None):
     """Route plain-text traffic on an assigned channel to its agent.
 
     Returns the agent's response string, or None if there is no agent for this
@@ -2370,11 +2564,13 @@ def route_channel_agent(text, channel_idx, sender_id):
         ep_name = spec.get("endpoint")
         if ep_name:
             info_print(f"[ChannelAgent] ch{channel_idx} → AI endpoint '{ep_name}'")
-            resp = get_ai_response(text, endpoint=ep_name)
-            return resp if resp else "🤖 [No response]"
-        provider = spec.get("provider") or AI_PROVIDER
-        info_print(f"[ChannelAgent] ch{channel_idx} → AI provider '{provider}'")
-        resp = get_ai_response(text, provider=provider, sender_id=sender_id)
+            resp = _ai_for_channel_agent(text, endpoint=ep_name, sender_id=sender_id, ctx=ctx)
+        else:
+            provider = spec.get("provider") or AI_PROVIDER
+            info_print(f"[ChannelAgent] ch{channel_idx} → AI provider '{provider}'")
+            resp = _ai_for_channel_agent(text, provider=provider, sender_id=sender_id, ctx=ctx)
+        if resp is WEB_TOOLS_ASYNC:
+            return resp
         return resp if resp else "🤖 [No response]"
 
     if agent == "extension":
@@ -2423,7 +2619,7 @@ def route_channel_agent(text, channel_idx, sender_id):
 # -----------------------------
 # Revised Command Handler (Case-Insensitive)
 # -----------------------------
-def handle_command(cmd, full_text, sender_id):
+def handle_command(cmd, full_text, sender_id, ctx=None):
   cmd = cmd.lower()
   dprint(f"handle_command => cmd='{cmd}', full_text='{full_text}', sender_id={sender_id}")
   # --- Extension command routing (runs before built-ins) ---
@@ -2446,9 +2642,11 @@ def handle_command(cmd, full_text, sender_id):
       if not pin_is_valid(user_prompt):
         return "Security code missing or invalid. Use 'PIN=XXXX'"
       user_prompt = strip_pin(user_prompt)
+    # The command came from a radio user, so the message context travels with it.
+    # Without ctx (MCP, the dashboard) this stays a plain one-shot request.
     ai_answer = get_ai_response(user_prompt, sender_id=sender_id,
-                                network=_ctx().routing.get("network") or "meshtastic",
-                                allow_tools=True)
+                                network=(ctx.network if ctx else "meshtastic"),
+                                allow_tools=ctx is not None, ctx=ctx)
     return ai_answer if ai_answer else "🤖 [No AI response]"
   elif cmd == WHEREAMI_COMMAND:
     lat, lon, tstamp = get_node_location(sender_id)
@@ -2584,15 +2782,21 @@ def get_available_commands_text():
   """One-line string of commands for logs/terminal."""
   return ", ".join(cmd for cmd, _ in get_available_commands_list())
 
-def parse_incoming_text(text, sender_id, is_direct, channel_idx, network="meshtastic"):
+def parse_incoming_text(text, sender_id, is_direct, channel_idx, network="meshtastic",
+                        reply_to_ts=None, reply_target=None):
   dprint(f"parse_incoming_text => text='{text}' is_direct={is_direct} channel={channel_idx}")
   info_print(f"[Info] Received from node {sender_id} (direct={is_direct}, ch={channel_idx}) => '{text}'")
-  # Routing facts for this message, read by the web-tools gate further down the
-  # call chain. Fresh per message, and this thread is the only one handling it.
-  ctx = _ctx()
-  ctx.routing = {"is_direct": is_direct, "channel_idx": channel_idx, "network": network,
-                 "sender_id": sender_id}
-  ctx.pending_reply = None
+  # Routing facts for this message, handed to everything that answers it. This is
+  # a value, not thread state: it cannot outlive the message, and a caller that
+  # arrives here without going through the radio (an extension, an automated
+  # check) simply has no context and gets the conservative answer.
+  ctx = _MessageCtx(
+      network=network, sender_id=sender_id, is_direct=bool(is_direct),
+      channel_idx=None if channel_idx is None else int(channel_idx),
+      reply_to_ts=reply_to_ts,
+      reply_target=reply_target or _reply_target_for(network, sender_id, is_direct, channel_idx),
+      send_gen=mesh_interface_send_gen,
+  )
   text = text.strip()
   if not text:
     return None
@@ -2610,7 +2814,7 @@ def parse_incoming_text(text, sender_id, is_direct, channel_idx, network="meshta
   # reply_in_channels, or the LongFast setting. Only AI/agent chatter is gated below.
   if text.startswith("/"):
     cmd = text.split()[0]
-    return handle_command(cmd, text, sender_id)
+    return handle_command(cmd, text, sender_id, ctx=ctx)
   # --- Below here are AI / agent chat replies, which ARE gated. ---
   if is_direct and not config.get("reply_in_directs", True):
     return None
@@ -2629,9 +2833,9 @@ def parse_incoming_text(text, sender_id, is_direct, channel_idx, network="meshta
     return None
   if is_direct:
     return _ai_for_message(text, sender_id, network,
-                           allow_tools=bool(WEB_TOOLS_CONFIG.get("enabled", False)))
+                           allow_tools=_web_tools_config_flag("enabled", False), ctx=ctx)
   if has_agent:
-    return route_channel_agent(text, channel_idx, sender_id)
+    return route_channel_agent(text, channel_idx, sender_id, ctx=ctx)
   return None
 
 # -----------------------------
@@ -2789,7 +2993,8 @@ def route_and_respond(network, sender_id, sender_name, text, is_direct, channel_
             return
         if sender_id in AI_NODE_IDS:
             return
-        resp = parse_incoming_text(text, sender_id, is_direct, channel_idx, network=network)
+        resp = parse_incoming_text(text, sender_id, is_direct, channel_idx, network=network,
+                                   reply_to_ts=reply_to_ts, reply_target=reply_target)
         if resp is WEB_TOOLS_ASYNC:
             # A web-search answer was queued on the worker; it replies on its own.
             return
@@ -10241,6 +10446,11 @@ def main():
             except Exception:
                 pass
             _close_interface(interface)
+            global mesh_interface_send_gen
+            # A reconnect replaces the interface object. Anything queued against
+            # the old one must know, so the generation moves before the new
+            # object is published.
+            mesh_interface_send_gen += 1
             interface = connect_interface_with_timeout(MESHTASTIC_CONNECT_TIMEOUT)
             # Update app_context so extensions always see the current interface
             if app_context is not None:

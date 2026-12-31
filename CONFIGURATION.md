@@ -200,15 +200,31 @@ Then in `config.json`:
 
 **What it covers.** Only routes that use the OpenAI-compatible chat/completions API:
 the `grok`, `openrouter`, `groq`, `deepseek`, `mistral` and `openai_compatible`
-providers, plus named endpoints in `ai_endpoints` that you list by name in
-`web_tools.endpoints`. LM Studio, OpenAI, Ollama, Claude, Gemini, Home Assistant and
-extension providers (Hermes, OpenClaw) are not touched. A named endpoint that is not
-listed keeps getting the plain one-shot request it always got.
+providers, plus **any** named endpoint in `ai_endpoints` that you list by name in
+`web_tools.endpoints` (a named endpoint's `type` only selects a default URL; all of
+them are driven through the same request builder, so all of them can carry a tool
+call). Listing any name in `web_tools.endpoints` means *only* those endpoints: the
+globally selected provider then keeps its plain request.
 
-**Who gets it.** Direct messages only, unless you set `allow_channels` to `true`
-(Meshtastic channel 0 stays excluded, matching `ai_respond_on_longfast`). Calls with
-no known sender — the MCP `mesh_ai_query` tool, Telegram convenience commands, the
-WebUI — never get tools, because there is no identity to hold a search against.
+LM Studio, the built-in `openai` route, Ollama, Claude, Gemini, Home Assistant and
+extension providers (Hermes, OpenClaw) have their own senders and payloads and are not
+touched. An endpoint you do not list keeps getting the plain one-shot request it always
+got.
+
+**Who gets it.** Direct messages only, unless you set `allow_channels` to `true`.
+Meshtastic channel 0 stays excluded even then, matching `ai_respond_on_longfast`;
+MeshCore's channel 0 follows the ordinary channel rule, as everywhere else in the
+router. `allow_dms` (default `true`) is the other side of that switch. Both must be
+written as real JSON booleans: `"false"` is not `false`, and a value that is not a
+boolean falls back to the documented default with a warning at startup rather than
+silently widening who can trigger a search.
+
+Calls with no message context — the MCP `mesh_ai_query` tool, Telegram convenience
+commands, the WebUI, and any extension that calls the AI helper directly — never get
+tools, because there is no identity to hold a search against. Context is passed with
+the request rather than remembered per thread, so a context-free call can never
+inherit the routing, or the search permission, of the message that happened to be
+handled before it on the same thread.
 
 **Limits, and what they do and do not bound:**
 
@@ -222,14 +238,23 @@ WebUI — never get tools, because there is no identity to hold a search against
 | `deadline_seconds` | 30 | Whole-request deadline, including model calls and searches. |
 | `per_sender_per_minute` | 2 | Admissions per radio sender per minute. |
 | `global_per_minute` | 12 | Admissions across the installation per minute. |
-| `max_queue` | 3 | Waiting web requests before a sender is told the bot is busy. |
+| `max_queue` | 3 | Jobs allowed to wait (1 to 32; at least one, plus the one in flight). |
 | `backend` | `duckduckgo` | One named engine. `auto`/`all` are rejected: they would fan out to several engines at once. |
 | `region` | `us-en` | Search region passed to the engine. |
 
 Search answers are **not** retained: nothing is written to disk, and the search text
-is not replayed into later turns. Provider token usage is recorded per POST for
-logging only, not billed or capped — a searched request resends the conversation, so
-its input count is not the cost of the search itself.
+is not replayed into later turns. Provider token usage is reported per POST for logging
+only, not billed or capped — a searched request resends the conversation, so its input
+count is not the cost of the search itself.
+
+The per-sender and global limits are token buckets, not sliding windows: after an idle
+minute a sender can spend its whole allowance at once (`per_sender_per_minute`
+searches back to back), and one endpoint still only runs one search at a time.
+
+Two things the deadline does **not** do: it cannot interrupt a model call or a search
+that has already overrun its own timeout, and it does not stop a provider from
+returning a long answer. It bounds when new work starts and how much time is left for
+the work that follows.
 
 **What is still exposed.** Turn search on only where you accept these:
 
@@ -245,6 +270,15 @@ its input count is not the cost of the search itself.
 - Web-enabled requests are answered on a worker thread so the radio receive path
   stays responsive, which means the answer can arrive seconds after the question, and
   out of order with a later message from the same person.
+- The answer is addressed to the message that asked for it. If the Meshtastic radio
+  reconnects while a search is running, the queued answer is dropped with a log line
+  instead of being pushed through the replacement connection, and the question stands
+  unanswered until you ask again.
+- A searched answer is put through the same output sanitizer and length limit as every
+  other AI reply.
+- Requests are never redirected: a model endpoint that answers with a redirect gets an
+  error rather than a second POST carrying the same API key to a different host. (The
+  plain senders keep their existing behaviour; this only applies to tool rounds.)
 
 Web fetch (`web_fetch`) is deliberately **not** part of this. Fetching a model-chosen
 URL from a machine that also holds your configuration and talks to your radios needs

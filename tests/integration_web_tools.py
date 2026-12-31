@@ -10,14 +10,15 @@ makes no outbound search request.
 
 import json
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-RUNDIR = os.path.join(ROOT, ".itrun_web")
 PORT = 8098
 
 sent = []          # replies the app tried to put on the radio
@@ -67,7 +68,7 @@ def _tool_result_seen(body):
     return any(m.get("role") == "tool" for m in body.get("messages", []))
 
 
-def write_config():
+def write_config(rundir):
     cfg = {
         "ai_provider": "openai_compatible",
         "openai_compatible_url": f"http://127.0.0.1:{PORT}/v1",
@@ -77,6 +78,11 @@ def write_config():
         "meshtastic_enabled": False,
         "meshcore": {"enabled": False},
         "webui": {"host": "127.0.0.1", "auth": {"enabled": False}},
+        # A channel with an assigned agent is the case where a channel request
+        # really reaches the model; without it the router never posts at all and a
+        # "no tools on channels" check would pass on an empty request list.
+        "reply_in_channels": True,
+        "channel_agents": {"1": {"agent": "ai", "enabled": True}},
         "web_tools": {
             "enabled": True,
             "backend": "duckduckgo",
@@ -85,7 +91,7 @@ def write_config():
             "deadline_seconds": 10,
         },
     }
-    with open(os.path.join(RUNDIR, "config.json"), "w", encoding="utf-8") as handle:
+    with open(os.path.join(rundir, "config.json"), "w", encoding="utf-8") as handle:
         json.dump(cfg, handle, indent=2)
 
 
@@ -98,20 +104,16 @@ def wait_for_replies(app, count, timeout=10.0):
 
 
 def main():
-    os.makedirs(RUNDIR, exist_ok=True)
-    for stale in os.listdir(RUNDIR):
-        path = os.path.join(RUNDIR, stale)
-        if os.path.isdir(path):
-            for leaf in os.listdir(path):
-                os.remove(os.path.join(path, leaf))
-        elif stale.endswith(".json") or stale.endswith(".log"):
-            os.remove(path)
-    write_config()
+    # A throwaway working directory, so a rerun can never inherit the previous
+    # run's config, log or archive, and nothing is written inside the checkout.
+    rundir = tempfile.mkdtemp(prefix="meshapi-web-")
+    write_config(rundir)
 
     server = HTTPServer(("127.0.0.1", PORT), ScriptedAI)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    os.chdir(RUNDIR)
+    cwd = os.getcwd()
+    os.chdir(rundir)
     sys.path.insert(0, ROOT)
     app = __import__("mesh-api")
 
@@ -198,20 +200,25 @@ def main():
     # 3. A channel message gets no tools by default.
     reset()
     app.parse_incoming_text("how high is Denver?", "!dfffd31d", False, 1, network="meshtastic")
-    if bodies:
-        check("channel request advertises no tools", "tools" not in bodies[0],
-              json.dumps(bodies[0])[:160])
-    else:
-        check("channel reply gated, and no tools offered", True)
+    real_sleep(0.4)
+    check("channel request advertises no tools", bool(bodies) and "tools" not in bodies[0],
+          json.dumps(bodies[0])[:160] if bodies else "no request made")
     check("no queued channel answer appeared", not wait_for_replies(app, 1, timeout=1.0),
           str(sent))
 
-    # 4. A sender-less caller (the MCP/Telegram shape) never gets tools.
+    # 4. A caller with no message context (the MCP/Telegram shape) never gets
+    #    tools, even right after a DM that did, and even when it asks for them.
     reset()
-    app._request_ctx.routing_ctx = None
-    out = app.get_ai_response("what is the elevation of Denver?", allow_tools=True)
+    app.parse_incoming_text("how high is Denver?", "!dfffd31d", True, 0, network="meshtastic")
+    wait_for_replies(app, 1)
+    reset()
+    out = app.get_ai_response("what is the elevation of Denver?", allow_tools=True,
+                              sender_id="!dfffd31d", network="meshtastic")
     check("sender-less get_ai_response advertises no tools",
-          bodies and "tools" not in bodies[0], json.dumps(bodies[0])[:160] if bodies else "no request")
+          bool(bodies) and "tools" not in bodies[0],
+          json.dumps(bodies[0])[:160] if bodies else "no request made")
+    check("sender-less get_ai_response answers its own caller, not the radio",
+          isinstance(out, str) and not sent, f"answer={out!r} sent={sent}")
 
     # 5. A DM with web_tools disabled is byte-for-byte the old one-shot request.
     reset()
@@ -255,6 +262,9 @@ def main():
     if failed:
         print("FAILED: " + "; ".join(failed))
     server.shutdown()
+    os.chdir(cwd)
+    sys.path.remove(ROOT)
+    shutil.rmtree(rundir, ignore_errors=True)
     return 1 if failed else 0
 
 

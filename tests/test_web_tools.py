@@ -59,6 +59,56 @@ def call(call_id, query='Colorado news', *, args=None, name='web_search'):
     }}
 
 
+class _FakeResponse:
+    """Stands in for the MESH-API response wrapper: parsed body plus raw text."""
+
+    def __init__(self, parsed, text):
+        self.parsed = parsed
+        self.text = text
+
+
+class ResponseShapeTests(unittest.TestCase):
+    """The loop reads the sender's response wrapper, and never indexes raw text.
+
+    MESH-API keeps both forms of a reply because the sender prints the raw text
+    and the loop needs the decoded body. A body that is not JSON must read as "no
+    message": the plain sender has always treated that as a failed request, and a
+    loop that subscripted a str would turn a provider hiccup into an exception on
+    the radio path.
+    """
+
+    def _tools(self):
+        return WebTools(WebToolsConfig(enabled=True, max_tool_calls=1),
+                        search=lambda q, **kw: [{"title": "t", "href": "https://e.invalid",
+                                                 "body": "b"}],
+                        sanitize=lambda text: text)
+
+    def test_wrapper_body_is_read(self):
+        body = {"choices": [{"message": {"role": "assistant", "content": "wrapped answer"}}]}
+        transport = Transport((200, _FakeResponse(body, json.dumps(body))))
+        out = self._tools().complete(dict(BASELINE), transport, timeout=5, allow_tools=True,
+                                      network="meshtastic", sender_id="!00000001")
+        self.assertEqual(out, "wrapped answer")
+
+    def test_non_json_body_is_not_indexed(self):
+        transport = Transport((200, _FakeResponse(None, "<html>gateway timed out</html>")))
+        out = self._tools().complete(dict(BASELINE), transport, timeout=5, allow_tools=True,
+                                      network="meshtastic", sender_id="!00000002")
+        self.assertIsNone(out)
+
+    def test_wrapper_rejection_is_recognised(self):
+        body = {"error": {"message": "this model does not support tools", "code": "bad_request"}}
+        plain = {"choices": [{"message": {"role": "assistant", "content": "no-tools answer"}}]}
+        transport = Transport(
+            (400, _FakeResponse(body, json.dumps(body))),
+            (200, _FakeResponse(plain, json.dumps(plain))),
+        )
+        out = self._tools().complete(dict(BASELINE), transport, timeout=5, allow_tools=True,
+                                      network="meshtastic", sender_id="!00000003")
+        self.assertEqual(out, "no-tools answer")
+        self.assertNotIn("tools", transport.posts[-1][0])
+
+
 class WebToolsTests(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()

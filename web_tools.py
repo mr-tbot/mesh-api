@@ -90,7 +90,11 @@ class CallUsage:
     provider_reported: bool  # False when one or more fields had to be estimated
 
 
-_ModelPost = Callable[..., tuple[int, Mapping[str, Any] | None]]
+_ModelPost = Callable[..., tuple[int, Any]]
+# The body is either the decoded JSON mapping or the MESH-API _AIResponse
+# wrapper, which carries the decoded body plus the raw text the sender prints.
+# _parsed_body() accepts either, so this module never needs to know about the
+# wrapper.
 _Search = Callable[..., list[dict[str, str]]]
 _Bucket = tuple[float, float]  # (available tokens, last debit time)
 
@@ -150,7 +154,19 @@ def _tool_schema() -> dict:
     }
 
 
-def _message(body: Mapping | None) -> Mapping | None:
+def _parsed_body(body: Any) -> Mapping | None:
+    """Accept a decoded mapping or the MESH-API response wrapper, never raw text.
+
+    A non-JSON body must read as "no message": the text-only sender has always
+    treated it as a failed request, and a loop that indexed into a str would turn
+    a provider hiccup into an exception.
+    """
+    parsed = getattr(body, "parsed", body)
+    return parsed if isinstance(parsed, Mapping) else None
+
+
+def _message(body: Any) -> Mapping | None:
+    body = _parsed_body(body)
     if isinstance(body, Mapping):
         choices = body.get('choices')
         if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
@@ -165,8 +181,9 @@ def _estimated_tokens(value: Any) -> int:
     return (len(json.dumps(value, separators=(',', ':'))) + 3) // 4
 
 
-def _usage(payload: dict, body: Mapping | None) -> CallUsage:
-    usage = body.get('usage') if isinstance(body, Mapping) else None
+def _usage(payload: dict, body: Any) -> CallUsage:
+    parsed = _parsed_body(body)
+    usage = parsed.get('usage') if parsed is not None else None
 
     def count(field: str) -> int | None:
         n = usage.get(field) if isinstance(usage, Mapping) else None
@@ -203,8 +220,11 @@ _UNSUPPORTED = re.compile(
 )
 
 
-def _explicit_tool_rejection(status: int, body: Mapping | None) -> bool:
-    if status not in (200, 400, 422, 501) or not isinstance(body, Mapping):
+def _explicit_tool_rejection(status: int, body: Any) -> bool:
+    if status not in (200, 400, 422, 501):
+        return False
+    body = _parsed_body(body)
+    if body is None:
         return False
     error = body.get('error')
     if not isinstance(error, Mapping) or (status == 200 and _message(body) is not None):
