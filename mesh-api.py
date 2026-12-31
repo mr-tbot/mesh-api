@@ -2081,6 +2081,12 @@ def _deliver_ai_reply(ctx, text):
 # runs or how creative the config gets.
 _WEB_TOOLS_FLAG_WARNED = {}
 _WEB_TOOLS_FLAG_WARN_LIMIT = 8
+# The decide-and-record step below has to be one step. The flags are read from the
+# radio threads and from the worker, so two messages carrying the same bad spelling
+# can otherwise both see an empty set and both warn, which is the per-message spam
+# this dedup exists to prevent. The lock is only around the bookkeeping; the print
+# stays outside it.
+_WEB_TOOLS_FLAG_WARN_LOCK = threading.Lock()
 
 
 def _web_tools_config_flag(name, default):
@@ -2090,18 +2096,21 @@ def _web_tools_config_flag(name, default):
     writes "allow_channels": "false" means off and must get off. Anything that is
     not a real bool falls back to the documented default with a warning, so the
     mistake is visible instead of silently widening who can trigger a search. The
-    fallback is applied on every call; only the warning is deduplicated, so a
-    misconfigured scope flag cannot fill the log once per message.
+    fallback is applied on every call; only the warning is deduplicated, once per
+    bad spelling and under a lock, so a misconfigured scope flag cannot fill the log
+    once per message and two threads reading the same spelling cannot both warn.
     """
     value = WEB_TOOLS_CONFIG.get(name, default)
     if isinstance(value, bool):
         return value
-    seen = _WEB_TOOLS_FLAG_WARNED.setdefault(name, set())
     key = repr(value)
-    if key not in seen:
-        if len(seen) < _WEB_TOOLS_FLAG_WARN_LIMIT:
+    with _WEB_TOOLS_FLAG_WARN_LOCK:
+        seen = _WEB_TOOLS_FLAG_WARNED.setdefault(name, set())
+        warn = key not in seen and len(seen) < _WEB_TOOLS_FLAG_WARN_LIMIT
+        if warn:
             seen.add(key)
-            print(f"⚠️ web_tools.{name} must be true or false; using {default}.")
+    if warn:
+        print(f"⚠️ web_tools.{name} must be true or false; using {default}.")
     return default
 
 

@@ -902,12 +902,71 @@ def main():
                           if "allow_channels must be true or false" in line]
         check("every bad spelling of a scope flag still falls back to the documented default",
               all(result is False for result in spelling_results), f"{spelling_results}")
+        # Compared to the published number, not to the production constant: a check
+        # that reads the constant back from the code cannot notice the cap changing.
         check("many different bad spellings of one flag produce a bounded number of warnings",
-              len(spelling_warns) == app._WEB_TOOLS_FLAG_WARN_LIMIT
-              and len(app._WEB_TOOLS_FLAG_WARNED.get("allow_channels", ())) == app._WEB_TOOLS_FLAG_WARN_LIMIT,
+              len(spelling_warns) == 8
+              and len(app._WEB_TOOLS_FLAG_WARNED.get("allow_channels", ())) == 8,
               f"warnings={len(spelling_warns)} tracked={len(app._WEB_TOOLS_FLAG_WARNED.get('allow_channels', ()))}")
         app.WEB_TOOLS_CONFIG["allow_channels"] = original_channels
         app._WEB_TOOLS_FLAG_WARNED.pop("allow_channels", None)
+
+        # Deduplication only holds if deciding and recording are one step. Two radio
+        # threads reading the same bad spelling can both find an empty set and both
+        # warn, which is the per-message spam the rule exists to stop, and a harness
+        # cannot reliably schedule that race. So the boundary is observed instead:
+        # the warn lock is wrapped in a stand-in that counts entries and notices if a
+        # second caller ever gets inside while the first is still there. A production
+        # change that drops the lock shows up here as zero entries rather than as an
+        # occasional double line in a log nobody compares.
+        warn_obs = {"entries": 0, "inside": 0, "overlaps": 0}
+
+        class _RecordingWarnLock:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                warn_obs["entries"] += 1
+                warn_obs["inside"] += 1
+                if warn_obs["inside"] > 1:
+                    warn_obs["overlaps"] += 1
+                self._inner.acquire()
+                return self
+
+            def __exit__(self, *exc):
+                warn_obs["inside"] -= 1
+                self._inner.release()
+                return False
+
+        real_warn_lock = app._WEB_TOOLS_FLAG_WARN_LOCK
+        app._WEB_TOOLS_FLAG_WARN_LOCK = _RecordingWarnLock(real_warn_lock)
+        app.WEB_TOOLS_CONFIG["allow_dms"] = "false"
+        app._WEB_TOOLS_FLAG_WARNED.pop("allow_dms", None)
+        warn_log = io.StringIO()
+        barrier = threading.Barrier(2)
+        raced = []
+
+        def read_flag():
+            barrier.wait(timeout=5.0)
+            with redirect_stdout(warn_log):
+                raced.append(app._web_tools_config_flag("allow_dms", True))
+
+        racers = [threading.Thread(target=read_flag) for _ in range(2)]
+        for racer in racers:
+            racer.start()
+        for racer in racers:
+            racer.join(timeout=5.0)
+        warn_lines = [line for line in warn_log.getvalue().splitlines()
+                      if "allow_dms must be true or false" in line]
+        check("a scope-flag warning is decided and recorded inside the warn lock, so two "
+              "messages with the same bad spelling produce one line",
+              warn_obs["entries"] >= 2 and warn_obs["overlaps"] == 0
+              and len(warn_lines) == 1 and all(result is True for result in raced),
+              f"entries={warn_obs['entries']} overlaps={warn_obs['overlaps']} "
+              f"lines={len(warn_lines)} values={raced}")
+        app._WEB_TOOLS_FLAG_WARN_LOCK = real_warn_lock
+        app.WEB_TOOLS_CONFIG["allow_dms"] = True
+        app._WEB_TOOLS_FLAG_WARNED.pop("allow_dms", None)
 
         # The warning is only worth printing if it names the depth the queue will
         # really have, so both are asserted from the same value: a quoted "5" runs
@@ -1006,6 +1065,37 @@ def main():
               f"rc={boot.returncode} out={(boot.stdout.strip().splitlines() or [''])[-1]!r} "
               f"err={boot.stderr.strip()[-200:]!r}")
         shutil.rmtree(boot_dir, ignore_errors=True)
+
+        # A second boot, this time with the feature switched on and an unusable
+        # deadline. The operator sees the startup warning, not the constructor
+        # exception, so muting that print leaves every in-process test green while the
+        # boot tells the operator nothing. The digits must not come back either: the
+        # value is described by its size.
+        boot2_dir = tempfile.mkdtemp(prefix="meshapi-boot-deadline-")
+        huge = "1" + "0" * 400
+        with open(os.path.join(boot2_dir, "config.json"), "w", encoding="utf-8") as fh:
+            # Written with json.dumps so the number really is the 401-digit integer
+            # the operator would type by hand; a hand-braced literal here risks a
+            # malformed file, and a malformed config falls back to defaults, which
+            # would quietly turn this boot check into a check of nothing.
+            json.dump({"web_tools": {"enabled": True, "deadline_seconds": int(huge)}},
+                      fh, indent=2)
+        boot2 = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, %r); m = __import__('mesh-api'); "
+             "print('BOOT2', m.WEB_TOOLS_STATUS)" % ROOT],
+            cwd=boot2_dir, capture_output=True, text=True, timeout=180)
+        boot2_out = boot2.stdout + boot2.stderr
+        check("an unusable deadline is refused at startup by real boot, named by size, "
+              "without echoing its digits",
+              boot2.returncode == 0 and "Traceback" not in boot2_out
+              and "Ignoring web_tools config: web_tools.deadline_seconds must be finite "
+                  "and positive (got an integer with 401 digits, too large to represent)"
+              in boot2_out
+              and huge not in boot2_out and "BOOT2 invalid config" in boot2_out,
+              f"rc={boot2.returncode} warns={[l for l in boot2_out.splitlines() if 'Ignoring web_tools' in l][:1]} "
+              f"last={(boot2.stdout.strip().splitlines() or [''])[-1]!r}")
+        shutil.rmtree(boot2_dir, ignore_errors=True)
 
         # ---- 12. the worker pool keeps exactly one consumer ----
         # Retire the current worker by handing the pool a new queue: the loop

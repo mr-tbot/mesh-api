@@ -24,6 +24,7 @@ PORT = 8098
 sent = []          # replies the app tried to put on the radio
 bodies = []        # request bodies the app POSTed to the model
 paths = []         # every URL path the endpoint saw, in order
+redirects_sent = []  # every 302 this endpoint actually issued, with its path
 redirect_mode = {"on": False}   # when set, the tool round answers 302
 
 
@@ -40,6 +41,7 @@ class ScriptedAI(BaseHTTPRequestHandler):
             # answered with a 302 instead of a completion. Whether the client
             # re-issues the request is the thing being checked, so the target
             # is served too, with an answer text no honest path can produce.
+            redirects_sent.append(self.path)
             self.send_response(302)
             self.send_header("Location", "/moved")
             self.send_header("Content-Length", "0")
@@ -177,6 +179,7 @@ def main():
         del bodies[:]
         del sent[:]
         del paths[:]
+        del redirects_sent[:]
 
     # 0. A stock install must not have this turned on.
     stock = json.load(open(os.path.join(ROOT, "config.json"), encoding="utf-8"))
@@ -325,6 +328,12 @@ def main():
     two_rounds = wait_for(lambda: len(paths) >= 2, timeout=8.0)
     got_reply = wait_for_replies(app, 1, timeout=4.0)
     redirect_mode["on"] = False
+    # The stimulus has to be proven, not assumed. A check that only looks for the
+    # absence of a follow-up request passes just as well when the fixture stopped
+    # issuing the redirect at all, which is how a pin like this quietly dies.
+    check("the redirect fixture really answered the tool round with a 302",
+          bool(redirects_sent) and "/moved" not in redirects_sent,
+          f"redirects_sent={redirects_sent} paths={paths}")
     check("a redirected tool round does not re-issue the request to the redirect target",
           idle and two_rounds and len(paths) >= 2 and "/moved" not in paths,
           f"idle={idle} two_rounds={two_rounds} paths={paths} posts={len(bodies)} "
