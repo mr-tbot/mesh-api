@@ -11,6 +11,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from conversation_memory import (  # noqa: E402
+    DEFAULTS,
     STORE_VERSION,
     ConversationMemory,
     estimate_tokens,
@@ -48,9 +49,28 @@ class TestPrincipalKey(unittest.TestCase):
             self.assertIsNone(principal_key("meshtastic", bad, True), bad)
 
     def test_meshcore_key_prefix_accepted_slug_refused(self):
-        self.assertEqual(principal_key("meshcore", MC, True), f"mc|{MC}|dm")
-        for bad in ("!mc-denver-rangers", "!mc-mc-unknown", "!mc-unknown", "!mc-0123456"):
-            self.assertIsNone(principal_key("meshcore", bad, True), bad)
+        self.assertEqual(principal_key("meshcore", MC, True, verified=False), f"mc|{MC}|dm")
+        for bad in ("!mc-denver-rangers", "!mc-mc-unknown", "!mc-unknown", "!mc-0123456",
+                    "!mc-deadbeefg", "!mc-zz998877"):
+            self.assertIsNone(principal_key("meshcore", bad, True, verified=False), bad)
+
+    def test_display_name_slug_that_looks_like_a_key_prefix_is_refused(self):
+        # A MeshCore channel sender name is parsed out of the message text. If it
+        # happens to normalise to eight hex-ish characters it must not be treated
+        # as a peer identity, so channel scope requires a verified id.
+        slug = "!mc-abcdef12"
+        self.assertEqual(principal_key("meshcore", slug, True, verified=False), f"mc|{slug}|dm")
+        cfg = {"include_channels": True}
+        self.assertIsNone(principal_key("meshcore", slug, False, 1, cfg, verified=False))
+        self.assertEqual(principal_key("meshcore", slug, False, 1, cfg, verified=True),
+                         f"mc|{slug}|ch1")
+
+    def test_channel_index_must_be_an_integer(self):
+        cfg = {"include_channels": True}
+        for bad in ("1", None, [], True):
+            key = principal_key("meshtastic", MT, False, bad, cfg)
+            if key is not None:
+                self.assertTrue(key.endswith("|chNone"), key)
 
     def test_networks_without_a_durable_principal_get_none(self):
         self.assertIsNone(principal_key("telegram", "tg-someone", True))
@@ -148,12 +168,125 @@ class TestCapsAndRetention(unittest.TestCase):
         self.assertTrue(msgs[0]["content"].encode("utf-8").decode("utf-8"))
 
     def test_byte_cap_per_conversation(self):
-        mem = ConversationMemory(mem_cfg(self.tmp, content_bytes_per_conversation=400,
+        # The cap has to be a cap. The first version of this test passed while the
+        # store held ten times the configured limit, because trimming subtracted
+        # from a running total that had already been blown by the newest exchange.
+        # 600, not 400: the constructor clamps this setting to its documented
+        # floor, and the store must obey the *effective* value.
+        mem = ConversationMemory(mem_cfg(self.tmp, content_bytes_per_conversation=600,
                                          max_turns_per_sender=200, max_context_tokens=32000))
+        self.assertEqual(mem.cfg["content_bytes_per_conversation"], 600)
         key = f"mt|{MT}|dm"
         for i in range(20):
             mem.record_turn(key, "c" * 100, "d" * 100)
-        self.assertLessEqual(mem.stats()["bytes"], 500)
+        self.assertLessEqual(mem.stats()["bytes"], 600)
+        msgs = mem.messages_for(key, "x")
+        self.assertEqual([m["role"] for m in msgs], ["user", "assistant"] * 3)
+
+    def test_newest_exchange_alone_over_cap_is_dropped_whole(self):
+        # A single oversized exchange must not be stored (and must not leave an
+        # orphan assistant turn behind), even though it is the newest thing.
+        mem = ConversationMemory(mem_cfg(self.tmp, content_bytes_per_conversation=600))
+        key = f"mt|{MT}|dm"
+        self.assertFalse(mem.record_turn(key, "q" * 400, "a" * 400))
+        self.assertEqual(mem.messages_for(key, "x"), [])
+        mem.record_turn(key, "small", "answer")
+        msgs = mem.messages_for(key, "x")
+        self.assertEqual([m["role"] for m in msgs], ["user", "assistant"])
+
+    def test_reload_validates_pairs_timestamps_and_key_shape(self):
+        mem = ConversationMemory(mem_cfg(self.tmp))
+        key = f"mt|{MT}|dm"
+        mem.record_turn(key, "q1", "a1")
+        path = mem.store_path
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        entry = data["conversations"][key]
+        entry["turns"].insert(0, {"role": "assistant", "content": "orphan", "ts": entry["turns"][0]["ts"]})
+        entry["turns"].append({"role": "user", "content": "dangling", "ts": entry["turns"][-1]["ts"]})
+        entry["last_seen"] = 12345  # wrong type, hand-edited
+        data["conversations"]["nonsense"] = {"turns": [], "last_seen": "2020-01-01T00:00:00Z"}
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        reloaded = ConversationMemory(mem_cfg(self.tmp))
+        msgs = reloaded.messages_for(key, "x")
+        self.assertEqual([m["content"] for m in msgs], ["q1", "a1"])
+        self.assertNotIn("nonsense", reloaded._store)
+        # Eviction after a bad load must not raise on the bogus timestamp.
+        small = ConversationMemory(mem_cfg(self.tmp, max_conversations=1))
+        small._store = dict(reloaded._store)
+        small._store["mt|!00000002|dm"] = {"turns": [{"role": "user", "content": "q", "ts": "x"}],
+                                           "last_seen": None, "bytes": 1}
+        small._evict_locked()
+
+    def test_expired_conversation_is_not_replayed_before_the_sweep(self):
+        mem = ConversationMemory(mem_cfg(self.tmp, retention_days=1))
+        key = f"mt|{MT}|dm"
+        mem.record_turn(key, "old question", "old answer")
+        entry = mem._store[key]
+        for turn in entry["turns"]:
+            turn["ts"] = "2020-01-01T00:00:00Z"
+        entry["last_seen"] = "2020-01-01T00:00:00Z"
+        self.assertEqual(mem.messages_for(key, "new question"), [])
+        self.assertEqual(mem.prune(), 1)
+
+    def test_forget_during_an_in_flight_request_is_not_resurrected(self):
+        mem = ConversationMemory(mem_cfg(self.tmp))
+        key = f"mt|{MT}|dm"
+        mem.record_turn(key, "first", "reply")
+        gen = mem.generation(key)
+        mem.forget(key)
+        # The provider finally answers the request that started before /forget.
+        self.assertFalse(mem.record_turn(key, "first", "late reply", expect_gen=gen))
+        self.assertEqual(mem.messages_for(key, "x"), [])
+        # A write with no generation guard still works (nothing to race).
+        self.assertTrue(mem.record_turn(key, "later", "fresh"))
+
+    def test_flush_refuses_a_store_a_later_start_would_reject(self):
+        mem = ConversationMemory(mem_cfg(self.tmp, max_store_bytes=1500, max_conversations=1000,
+                                         content_bytes_per_conversation=20000))
+        self.assertEqual(mem.cfg["max_store_bytes"], 1500)
+        for i in range(40):
+            mem.record_turn(f"mt|!0000{i:04d}|dm", "q" * 40, "a" * 40)
+        self.assertTrue(os.path.exists(mem.store_path))
+        # Whatever did make it to disk must be a file a later start will accept,
+        # even though the live store has since outgrown the serialized budget.
+        with open(mem.store_path, encoding="utf-8") as fh:
+            written = len(fh.read().encode("utf-8"))
+        self.assertLess(written, 1500)
+        reloaded = ConversationMemory(mem_cfg(self.tmp, max_store_bytes=1500))
+        self.assertLess(reloaded.stats()["conversations"], 40)
+        self.assertGreater(reloaded.stats()["conversations"], 0)
+        self.assertTrue(mem.messages_for("mt|!00000039|dm", "still here"))
+
+    def test_usage_telemetry_follows_retained_conversations(self):
+        mem = ConversationMemory(mem_cfg(self.tmp, max_conversations=1))
+        self.assertEqual(mem.cfg["max_conversations"], 1)
+        mem.record_turn("mt|!00000001|dm", "q1", "a1")
+        mem.record_usage("mt|!00000001|dm", {"prompt_tokens": 5, "completion_tokens": 5,
+                                             "total_tokens": 10})
+        time.sleep(0.011)
+        time.sleep(0.011)
+        mem.record_turn("mt|!00000002|dm", "q2", "a2")
+        mem.record_usage("mt|!00000002|dm", {"prompt_tokens": 7, "completion_tokens": 7,
+                                             "total_tokens": 14})
+        self.assertIn("mt|!00000002|dm", mem._usage)
+        self.assertNotIn("mt|!00000001|dm", mem._usage)
+        self.assertTrue(mem.flush(force=True))
+        reloaded = ConversationMemory(mem_cfg(self.tmp))
+        self.assertEqual(list(reloaded._usage), ["mt|!00000002|dm"])
+
+    def test_eviction_order_is_exact_even_within_one_second(self):
+        mem = ConversationMemory(mem_cfg(self.tmp, max_conversations=2))
+        key_a, key_b, key_c = "mt|!00000001|dm", "mt|!00000002|dm", "mt|!00000003|dm"
+        for key in (key_a, key_b, key_c):
+            mem.record_turn(key, "q", "a")  # same second, no sleeps
+        self.assertNotIn(key_a, mem._store)
+        self.assertIn(key_c, mem._store)
+        # Reading counts as use, so a busy conversation is not the one evicted.
+        mem.messages_for(key_c, "still talking")
+        mem.record_turn("mt|!00000004|dm", "q", "a")
+        self.assertIn(key_c, mem._store)
 
     def test_conversation_cap_evicts_least_recently_seen(self):
         mem = ConversationMemory(mem_cfg(self.tmp, max_conversations=3))
@@ -259,18 +392,39 @@ class TestPersistence(unittest.TestCase):
         reloaded = ConversationMemory(mem_cfg(self.tmp))
         self.assertEqual(reloaded.stats()["conversations"], 0)
 
-    def test_forget_sender_clears_all_scopes_for_that_sender_only(self):
+    def test_forget_sender_is_scoped_and_structured(self):
         mem = ConversationMemory(mem_cfg(self.tmp))
         mem.record_turn(f"mt|{MT}|dm", "private", "reply")
         mem.record_turn(f"mt|{MT}|ch1", "channel", "reply")
         mem.record_turn(f"mc|{MC}|dm", "other radio", "reply")
-        self.assertEqual(mem.forget_sender(MT), 2)
-        self.assertEqual(mem.stats()["conversations"], 1)
+        # A DM /forget clears only that sender's direct-message scope on that
+        # radio: not their channel history, and nobody else's on another radio.
+        self.assertEqual(mem.forget_sender("mt", MT), 1)
+        self.assertEqual(mem.messages_for(f"mt|{MT}|ch1", "x")[0]["content"], "channel")
         self.assertEqual(mem.messages_for(f"mc|{MC}|dm", "x")[0]["content"], "other radio")
+        # An explicit scope list widens it back out.
+        self.assertEqual(mem.forget_sender("mt", MT, scopes=("dm", "ch1")), 1)
+        self.assertEqual(mem.stats()["conversations"], 1)
+        # Matching is structured, so an id that is a prefix of another id, or a
+        # channel index that looks like part of an id, cannot widen the delete.
+        mem.record_turn(f"mc|{MC}|dm", "other radio again", "reply")
+        mem._store["mt|!12345678|dm"] = {"turns": [{"role": "user", "content": "someone else",
+                                                    "ts": "2026-01-01T00:00:00Z"}],
+                                         "last_seen": "2026-01-01T00:00:00Z", "bytes": 12, "seq": 1}
+        self.assertEqual(mem.forget_sender("mt", "!1234567"), 0)
+        self.assertEqual(mem.forget_sender("mt", "!12345678"), 1)
+        # Network may be named either way: the radio name ("meshcore") or the
+        # store prefix ("mc"). Naming the wrong one must not silently match
+        # nothing, so both spellings resolve to the same scope.
+        self.assertEqual(mem.forget_sender("meshcore", MC), 1)
+        mem.record_turn(f"mc|{MC}|dm", "other radio again", "reply")
+        self.assertEqual(mem.forget_sender("mc", MC), 1)
         # Nothing for an unknown sender, and no crash on junk input.
-        self.assertEqual(mem.forget_sender("!99999999"), 0)
-        self.assertEqual(mem.forget_sender(None), 0)
-        self.assertEqual(mem.forget_sender(12345), 0)
+        self.assertEqual(mem.forget_sender("mt", "!99999999"), 0)
+        self.assertEqual(mem.forget_sender("meshtastic", MT), 0)
+        self.assertEqual(mem.forget_sender("mt", None), 0)
+        self.assertEqual(mem.forget_sender("mt", 12345), 0)
+        self.assertEqual(mem.forget_sender("mt", MT, scopes=()), 0)
 
 
 class TestUsageAndConfig(unittest.TestCase):
@@ -298,6 +452,21 @@ class TestUsageAndConfig(unittest.TestCase):
         self.assertEqual(mem.cfg["max_context_tokens"], 32000)
         self.assertEqual(mem.cfg["max_turns_per_sender"], 2)
         self.assertEqual(mem.cfg["max_conversations"], 50)
+
+    def test_pathological_config_cannot_raise(self):
+        # A malformed opt-in block must cost the operator memory, not the bot:
+        # the store constructor may never raise into the startup path.
+        for bad in (["not", "a", "path"], {"path": "x"}, 12345, "", "   "):
+            mem = ConversationMemory(mem_cfg(self.tmpdir, store_path=bad))
+            self.assertTrue(mem.store_path.endswith("conversation_memory.json"), bad)
+        mem = ConversationMemory(mem_cfg(self.tmpdir, retention_days=float("inf"),
+                                         max_context_tokens=float("nan"),
+                                         max_turns_per_sender=None))
+        self.assertEqual(mem.cfg["retention_days"], DEFAULTS["retention_days"])
+        self.assertEqual(mem.cfg["max_context_tokens"], DEFAULTS["max_context_tokens"])
+        self.assertEqual(mem.cfg["max_turns_per_sender"], DEFAULTS["max_turns_per_sender"])
+        mem.record_turn(f"mt|{MT}|dm", "q", "a")
+        self.assertEqual(len(mem.messages_for(f"mt|{MT}|dm", "x")), 2)
 
     def test_webui_nulls_fall_back_to_defaults(self):
         mem = ConversationMemory(mem_cfg(self.tmpdir, retention_days=None, max_context_tokens=None))

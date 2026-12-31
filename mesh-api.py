@@ -690,12 +690,20 @@ def _setup_conversation_memory():
     if not CONVERSATION_MEMORY_AVAILABLE or not MEMORY_CONFIG.get("enabled"):
         conversation_memory = None
         return
-    conversation_memory = ConversationMemory(MEMORY_CONFIG, log=info_print)
-    stats = conversation_memory.stats()
-    print(f"💬 Conversation memory on: {stats['conversations']} conversation(s), "
-          f"{stats['turns']} turn(s), keeps the last {stats['retention_days']} day(s) "
-          f"(store: {stats['store_path']}).")
-    _memory_durability_check()
+    # A bad opt-in value must cost the operator conversation memory, not the bot.
+    # Anything the constructor rejects (or later discovers it cannot write) falls
+    # back to the unchanged one-shot behaviour with one actionable line.
+    try:
+        conversation_memory = ConversationMemory(MEMORY_CONFIG, log=info_print)
+        stats = conversation_memory.stats()
+        print(f"💬 Conversation memory on: {stats['conversations']} conversation(s), "
+              f"{stats['turns']} turn(s), keeps the last {stats['retention_days']} day(s) "
+              f"(store: {stats['store_path']}).")
+        _memory_durability_check()
+    except Exception as e:
+        conversation_memory = None
+        print(f"⚠️ conversation memory could not start ({e.__class__.__name__}: {e}); "
+              f"AI calls stay one-shot. Check the memory block in config.json.")
 
 
 def _memory_durability_check():
@@ -711,6 +719,11 @@ def _memory_durability_check():
         return
     try:
         store_dir = os.path.dirname(conversation_memory.store_path) or "."
+        if not os.path.isdir(store_dir) or not os.access(store_dir, os.W_OK):
+            print(f"⚠️ conversation memory: {store_dir} is missing or unwritable, so "
+                  f"stored conversations will not survive a restart. Create and "
+                  f"mount that directory (docker-compose.yml: ./mesh-api/data:/app/data) "
+                  f"or point memory.store_path somewhere writable.")
         if not os.path.exists("/.dockerenv"):
             return
         if os.stat(store_dir).st_dev == os.stat("/app").st_dev:
@@ -725,15 +738,31 @@ def _memory_durability_check():
 # is the only place that assembles a messages array in this file. Every other
 # provider builds its own prompt shape and keeps behaving one-shot until a later
 # change covers it; that is called out in the log rather than left silent.
+#
+# This list is the *built-in ai_provider* set. It deliberately does NOT include
+# "openai": selecting ai_provider "openai" uses send_to_openai(), a separate
+# sender with its own payload (and its own reasoning-model controls), which this
+# change does not touch. The same helper is also what named endpoints of type
+# "openai_compatible" and "hermes" use, so those named endpoints do get history
+# while named endpoints of other types do not — see _memory_supports().
 _MEMORY_SUPPORTED_PROVIDERS = {
-    "openai_compatible", "openai", "openrouter", "groq", "deepseek", "mistral", "grok",
+    "openai_compatible", "openrouter", "groq", "deepseek", "mistral", "grok",
 }
 
 
-def _current_memory_key(explicit=None):
-    """Memory key for the request being handled, or None for 'stay stateless'."""
-    if explicit:
-        return explicit
+def _network_prefix(network):
+    """Store prefix for a radio network ('mt' / 'mc'), None for anything else."""
+    net = (network or "").lower()
+    return {"meshtastic": "mt", "meshcore": "mc"}.get(net)
+
+
+def _current_memory_key():
+    """Memory key for the request being handled, or None for 'stay stateless'.
+
+    There is deliberately no way for a caller to name a scope directly. A raw
+    key argument would let any caller read or write any other conversation
+    without going through the routing checks, and nothing in-tree needs it.
+    """
     if not conversation_memory or not getattr(conversation_memory, "enabled", False):
         return None
     if principal_key is None:
@@ -742,15 +771,30 @@ def _current_memory_key(explicit=None):
     if not ctx:
         return None
     try:
+        # verified: the id came from the radio's own peer handling. Meshtastic
+        # DMs carry a resolved node id; MeshCore DMs carry a pubkey prefix that
+        # the radio truncates to eight characters, so two contacts sharing that
+        # prefix would share a conversation and this is treated as unverified.
+        # Channel senders on both radios are display strings and never verified.
+        verified = (bool(ctx.get("is_direct"))
+                    and (ctx.get("network") or "").lower() == "meshtastic")
         return principal_key(ctx["network"], ctx["sender_id"], ctx["is_direct"],
-                             ctx.get("channel_idx"), conversation_memory.cfg)
+                             ctx.get("channel_idx"), conversation_memory.cfg,
+                             verified=verified)
     except Exception as e:
         print(f"⚠️ conversation memory key failed: {e}")
         return None
 
 
 def _memory_supports(provider_name, endpoint_name=None):
-    """Whether this route can carry history, with a one-time notice when it cannot."""
+    """Whether this route can carry history, with a one-time notice when it cannot.
+
+    Support is decided by the code path the request will take, not by a label:
+    only the shared OpenAI-compatible request builder assembles a messages
+    array. Note that the memory key is not partitioned by backend, so if a
+    channel agent pins a different endpoint from the global provider, the same
+    conversation scope can be replayed to either one. CONFIGURATION.md says so.
+    """
     if endpoint_name:
         ep = AI_ENDPOINTS.get(endpoint_name) if isinstance(AI_ENDPOINTS, dict) else None
         ep_type = str((ep or {}).get("type") or "openai_compatible").lower()
@@ -808,13 +852,15 @@ def _memory_note(mem_key, provider_label):
     return _note
 
 
-def _memory_record(mem_key, prompt, answer):
+def _memory_record(mem_key, prompt, answer, expect_gen=None):
     if not mem_key or not conversation_memory or not answer:
         return
     if answer.startswith("🤖 [No response"):
         return
     try:
-        conversation_memory.record_turn(mem_key, prompt, answer)
+        # expect_gen makes a late write from an in-flight request a no-op if the
+        # user ran /forget while the provider was still answering.
+        conversation_memory.record_turn(mem_key, prompt, answer, expect_gen=expect_gen)
     except Exception as e:
         print(f"⚠️ conversation memory write failed: {e}")
 
@@ -1935,7 +1981,7 @@ def _ext_ai_response(ext, prompt, sender_id=None):
     return fn(prompt)
 
 
-def get_ai_response(prompt, provider=None, endpoint=None, sender_id=None, memory_key=None):
+def get_ai_response(prompt, provider=None, endpoint=None, sender_id=None):
     """Get an AI response. ``provider`` overrides the global AI_PROVIDER so a
     channel agent can pin a specific provider (e.g. hermes) per channel.
     ``endpoint`` routes to a user-defined named AI endpoint instead (v0.7.3.1).
@@ -1945,19 +1991,22 @@ def get_ai_response(prompt, provider=None, endpoint=None, sender_id=None, memory
     When ``memory.enabled`` is on, the conversation-memory module retains recent
     turns for this sender and replays them into the request, so a follow-up
     question no longer loses the context of the one it follows. The scope is
-    derived from the message being handled (network, sender, direct or channel),
-    not from a bare sender id; see conversation_memory.py. ``memory_key`` lets a
-    caller pass an explicit scope. Home Assistant keeps its own continuity and is
-    skipped so the same exchange is never stored twice."""
-    mem_key = _current_memory_key(memory_key)
+    derived from the message being handled on this thread (network, sender,
+    direct or channel), never from a bare sender id and never from an argument:
+    a call that is not handling an inbound radio message stays exactly as
+    stateless as it is today. See conversation_memory.py. Home Assistant keeps
+    its own continuity and is skipped so the same exchange is never stored
+    twice."""
+    mem_key = _current_memory_key()
     supports_memory = bool(mem_key) and _memory_supports(provider, endpoint)
+    mem_gen = conversation_memory.generation(mem_key) if supports_memory else None
     history = _memory_history(mem_key, prompt, endpoint) if supports_memory else []
     note = _memory_note(mem_key, provider or endpoint) if supports_memory else None
     answer = None
     if endpoint:
         answer = send_to_named_endpoint(endpoint, prompt, history=history, usage_note=note)
         if supports_memory:
-            _memory_record(mem_key, prompt, answer)
+            _memory_record(mem_key, prompt, answer, mem_gen)
         return answer
     prov = (provider or AI_PROVIDER or "").lower()
     if prov == "lmstudio":
@@ -1999,7 +2048,7 @@ def get_ai_response(prompt, provider=None, endpoint=None, sender_id=None, memory
         print(f"⚠️ Unknown AI provider: {prov}")
         return None
     if supports_memory:
-        _memory_record(mem_key, prompt, answer)
+        _memory_record(mem_key, prompt, answer, mem_gen)
     return answer
 
 def send_discord_message(content):
@@ -2242,17 +2291,28 @@ def handle_command(cmd, full_text, sender_id):
   # --- Built-in commands ---
   if cmd == ABOUT_COMMAND:
     return "MESH-API Off Grid Chat Bot - By: MR-TBOT.com"
-  elif cmd == "/forget":
-    # Conversation memory is opt-in; so is clearing it from the radio. This only
-    # touches the memory store. Radio logs, the message archive, Home Assistant
-    # conversation state and anything the model provider kept are separate, and
-    # the reply says so rather than implying a total erasure.
-    if not conversation_memory or not getattr(conversation_memory, "enabled", False):
-      return "Conversation memory is off, so there is nothing stored to forget."
-    removed = conversation_memory.forget_sender(sender_id)
+  elif cmd == "/forget" and conversation_memory and getattr(conversation_memory, "enabled", False):
+    # Conversation memory is opt-in; so is clearing it from the radio, and when
+    # the feature is off this branch does not run at all, so a custom /forget
+    # command keeps behaving exactly as it did before. This only touches the
+    # memory store: radio logs, the message archive, Home Assistant conversation
+    # state and anything the model provider kept are separate, and the reply says
+    # so rather than implying a total erasure.
+    ctx = getattr(_request_ctx, "routing", None) or {}
+    prefix = _network_prefix(ctx.get("network"))
+    if not ctx.get("is_direct") or not prefix or not sender_id:
+      # On a shared channel the sender id is a display string on MeshCore, so a
+      # channel reply could confirm or clear someone else's history. Direct
+      # messages only.
+      return "Send /forget as a direct message to clear your own history."
+    removed = conversation_memory.forget_sender(prefix, sender_id, scopes=("dm",))
+    if removed and not conversation_memory.flush(force=True):
+      return ("⚠️ Cleared your history in this run, but the store file could not be "
+              "written, so it may come back after a restart.")
     if removed:
-      return (f"🧹 Cleared {removed} stored conversation(s) for you. Radio logs and the "
-              f"message archive are not affected.")
+      # No counts: confirming how many conversations existed is a small leak to
+      # whoever is reading the reply.
+      return "🧹 Cleared your stored conversations. Radio logs and the message archive are not affected."
     return "Nothing stored for you to clear."
   elif cmd in AI_COMMANDS:
     user_prompt = full_text[len(cmd):].strip()
@@ -2294,6 +2354,10 @@ def handle_command(cmd, full_text, sender_id):
       MOTD_COMMAND,
       "/extensions",
     ] + AI_COMMANDS + [SMS_COMMAND]
+    if conversation_memory and getattr(conversation_memory, "enabled", False):
+      # Listed only when the feature is on: with memory off the command does not
+      # exist, and a custom /forget keeps behaving exactly as before.
+      built_in.append("/forget")
     custom_cmds = [c.get("command") for c in commands_config.get("commands", [])]
     ext_cmds = []
     if extension_loader:
@@ -2399,28 +2463,47 @@ def get_available_commands_text():
   return ", ".join(cmd for cmd, _ in get_available_commands_list())
 
 def parse_incoming_text(text, sender_id, is_direct, channel_idx, network="meshtastic"):
+  """Route one inbound message, with its conversation scope pinned to this thread.
+
+  The scope is set here (before slash commands route) so every AI entry point
+  below — plain chat, the AI command, and a custom ai_prompt command — resolves
+  the same conversation, and restored afterwards, including on the exception
+  paths. That restore is the point: without it a later call that has no message
+  context (Telegram, the MCP tool, a published extension hook) would inherit the
+  previous sender's direct-message history, because the Meshtastic callback runs
+  routing inline on one thread and MeshCore reuses worker threads.
+  """
+  previous = getattr(_request_ctx, "routing", _UNSET)
+  _request_ctx.routing = {
+    "network": network or "",
+    "sender_id": sender_id,
+    "is_direct": is_direct,
+    "channel_idx": channel_idx,
+  }
+  try:
+    return _parse_incoming_text(text, sender_id, is_direct, channel_idx, network)
+  finally:
+    if previous is _UNSET:
+      try:
+        del _request_ctx.routing
+      except AttributeError:
+        pass
+    else:
+      _request_ctx.routing = previous
+
+
+_UNSET = object()
+
+
+def _parse_incoming_text(text, sender_id, is_direct, channel_idx, network="meshtastic"):
   dprint(f"parse_incoming_text => text='{text}' is_direct={is_direct} channel={channel_idx}")
   info_print(f"[Info] Received from node {sender_id} (direct={is_direct}, ch={channel_idx}) => '{text}'")
   text = text.strip()
   if not text:
     return None
-  # Record what conversation this message belongs to for the whole handling of
-  # this message, on this thread only. Set here (before slash commands route) so
-  # every AI entry point below — plain chat, the AI command, and a custom
-  # ai_prompt command — resolves the same scope, and so that nothing which calls
-  # get_ai_response() without message context (Telegram, the MCP tool, an
-  # extension) silently inherits somebody else's conversation: no context here
-  # means no memory.
-  if conversation_memory and conversation_memory.enabled:
-    try:
-      _request_ctx.routing = {
-        "network": network or "",
-        "sender_id": sender_id,
-        "is_direct": is_direct,
-        "channel_idx": channel_idx,
-      }
-    except Exception:
-      _request_ctx.routing = None
+  # The conversation scope for this message was pinned by parse_incoming_text.
+  # Anything that calls get_ai_response() without handling a message (Telegram,
+  # the MCP tool, an extension) therefore has no scope and stays stateless.
   # Ignore messages that look like they came from an AI node
   if text.startswith(AI_PREFIX_TAG):
     AI_NODE_IDS.add(sender_id)

@@ -39,19 +39,29 @@ backup ZIP: retained transcripts are conversation content, not diagnostics.
 
 import json
 import os
+import re
 import tempfile
 import threading
 import time
 from datetime import datetime, timezone
 
 # Bump when the on-disk shape changes so an old file is ignored rather than
-# half-parsed.
-STORE_VERSION = 1
+# half-parsed. v2 added the per-conversation "seq" recency counter.
+STORE_VERSION = 2
 
 # Rough conversion used when the provider does not report usage. Char count is
 # the safer of the common heuristics for prose; the module additionally caps by
 # UTF-8 bytes, which needs no tokenizer at all.
 CHARS_PER_TOKEN = 4.0
+
+# Accepted principal shapes. Anything else gets no memory.
+#   Meshtastic: "!" + exactly eight hex digits (the node-DB user id form).
+#   MeshCore:   "!mc-" + exactly eight hex characters, i.e. the pubkey-prefix
+#               form built by meshcore_core._sender_id(). A display-name slug
+#               that happens to be eight characters long is rejected by the hex
+#               requirement; longer slugs are rejected by the length.
+_MESH_NODE_ID_RE = re.compile(r"^![0-9a-fA-F]{8}$")
+_MC_KEY_ID_RE = re.compile(r"^!mc-[0-9a-fA-F]{8}$")
 
 # Defaults. All overridable from the ``memory`` block in config.json.
 DEFAULTS = {
@@ -96,54 +106,91 @@ def _as_int(cfg, key, lo, hi):
     """Read an int from config, clamped. Never trusts the WebUI form."""
     try:
         value = int(cfg.get(key, DEFAULTS[key]))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # Covers None, lists, dicts and float("inf"); a bad opt-in value must
+        # never be able to stop the bot, so it falls back to the default.
         return DEFAULTS[key]
     return max(lo, min(hi, value))
 
 
-def principal_key(network, sender_id, is_direct, channel_index=None, cfg=None):
+def principal_key(network, sender_id, is_direct, channel_index=None, cfg=None, verified=False):
     """Return the memory key for this message, or None for "no memory".
 
     Returning None is the safe answer far more often than it looks. Callers that
     have no sender (named endpoints, the custom ``ai_prompt`` command, Telegram,
     the MCP pseudo-sender) get None and therefore get today's one-shot behaviour
     with no change at all.
+
+    ``verified`` says whether the radio layer vouches for ``sender_id`` as a
+    cryptographically-derived peer identity rather than a display string.
+    MeshCore channel broadcasts are shared-key with no per-sender crypto id, so
+    their sender id is parsed out of the message text and is never verified.
     """
     cfg = cfg or {}
     if not sender_id or not isinstance(sender_id, str):
         return None
     network = (network or "").lower()
+    if not is_direct and not cfg.get("include_channels", DEFAULTS["include_channels"]):
+        return None
+    if not isinstance(channel_index, int) or isinstance(channel_index, bool):
+        # A channel index that is not an integer is a routing bug, not a scope.
+        channel_index = None
 
     if network == "meshtastic":
-        # The library resolves fromId to the node-DB user id, normally "!"+8 hex.
-        # "Unknown" is a real value the library emits for an unresolvable
-        # broadcast source, and is not a principal.
+        # The library resolves fromId to the node-DB user id, normally "!" plus
+        # eight hex digits. "Unknown" is a real value the library emits for an
+        # unresolvable broadcast source, and is not a principal. Anything that
+        # is not that exact shape is a display string, not an identity.
         ident = sender_id.strip()
-        if ident.lower() in ("unknown", "none", ""):
-            return None
-        if not ident.startswith("!") or len(ident) != 9:
-            # A node id we do not recognise. Refuse to build a durable identity
-            # out of a display string.
-            return None
-        if not is_direct and not cfg.get("include_channels", DEFAULTS["include_channels"]):
+        if not _MESH_NODE_ID_RE.match(ident):
             return None
         scope = "dm" if is_direct else f"ch{channel_index}"
         return f"mt|{ident}|{scope}"
 
     if network == "meshcore":
         ident = sender_id.strip()
-        # Only the key-prefix form is a principal. MeshCore also builds ids from
-        # a normalised channel name (!mc-<slug>, !mc-mc-unknown, !mc-unknown),
-        # and a name slug can alias another node or collide with a key prefix.
-        if not ident.startswith("!mc-") or len(ident) != 12:
+        # Only the key-prefix form is a candidate principal: meshcore_core builds
+        # "!mc-" plus the first eight hex characters of a contact's pubkey prefix.
+        # Channel broadcasts usually carry no pubkey at all, so the same function
+        # falls back to "!mc-" plus a normalised display-name slug, and a slug can
+        # alias a real key prefix. The eight-character truncation also means two
+        # contacts can share an id, so this is recorded as unverified.
+        if not _MC_KEY_ID_RE.match(ident):
             return None
-        if not is_direct and not cfg.get("include_channels", DEFAULTS["include_channels"]):
+        if not verified and not is_direct:
+            # Name-derived id on a shared-key channel: not an authenticated
+            # principal, so no durable memory.
             return None
         scope = "dm" if is_direct else f"ch{channel_index}"
         return f"mc|{ident}|{scope}"
 
     # Telegram, MCP, web, or any future network: no durable principal, no memory.
     return None
+
+
+def split_key(key):
+    """Split a memory key into (network, principal, scope). None when malformed."""
+    if not isinstance(key, str):
+        return None
+    parts = key.split("|")
+    if len(parts) != 3 or not all(parts):
+        return None
+    if parts[0] not in ("mt", "mc"):
+        return None
+    return parts[0], parts[1], parts[2]
+
+
+def principal_matches(key, network, principal):
+    """True when ``key`` belongs to exactly this network+principal.
+
+    Structured comparison, deliberately not a substring test: a sender id that
+    happens to be a prefix of another id, or a channel index that looks like
+    part of an id, must not widen the match.
+    """
+    parts = split_key(key)
+    if not parts:
+        return False
+    return parts[0] == network and parts[1] == principal
 
 
 def estimate_tokens(text):
@@ -186,6 +233,13 @@ class ConversationMemory:
         self._warned = set()
         self._dirty = False
         self._persist_available = None  # decided on first write
+        # Bumped when a conversation is deleted. A request that began before the
+        # delete carries the old generation and its late write is discarded, so
+        # "/forget" cannot be silently undone by an in-flight provider response.
+        self._gen = {}
+        # Monotonic counter used for exact least-recently-used ordering; ISO
+        # timestamps are only second-resolution and cannot order same-second use.
+        self._seq = 0
         self.load()
 
     # ------------------------------------------------------------------ config
@@ -196,7 +250,12 @@ class ConversationMemory:
 
     @property
     def store_path(self):
-        return self.cfg.get("store_path", DEFAULTS["store_path"])
+        path = self.cfg.get("store_path", DEFAULTS["store_path"])
+        if not isinstance(path, str) or not path.strip():
+            # A non-string store_path (a JSON array, for example) is a config
+            # mistake, not a crash: fall back to the default location.
+            return DEFAULTS["store_path"]
+        return path.strip()
 
     # -------------------------------------------------------------- persistence
 
@@ -245,27 +304,51 @@ class ConversationMemory:
         raw_turns = entry.get("turns")
         if not isinstance(raw_turns, list):
             return None
+        # Rebuild whole exchanges only. A store written by an older build, or
+        # hand-edited, may hold an assistant turn with no question in front of it
+        # or an orphan at the end; replaying that gets the request rejected by
+        # several providers.
         turns = []
         total = 0
         per_turn = self.cfg["content_bytes_per_turn"]
-        for turn in raw_turns[: self.cfg["max_turns_per_sender"] * 2]:
-            if not isinstance(turn, dict):
+        it = iter(raw_turns)
+        for turn in it:
+            if not isinstance(turn, dict) or turn.get("role") != "user":
                 continue
-            role = turn.get("role")
-            content = turn.get("content")
-            if role not in ("user", "assistant") or not isinstance(content, str) or not content:
-                continue
-            data = content.encode("utf-8")
-            if len(data) > per_turn:
-                content = data[:per_turn].decode("utf-8", "ignore")
+            pair = [turn]
+            nxt = next(it, None)
+            if isinstance(nxt, dict) and nxt.get("role") == "assistant":
+                pair.append(nxt)
+            else:
+                continue  # user turn with no answer: drop it
+            kept = []
+            for t in pair:
+                content = t.get("content")
+                if not isinstance(content, str) or not content:
+                    kept = None
+                    break
                 data = content.encode("utf-8")
-            if total + len(data) > self.cfg["content_bytes_per_conversation"]:
+                if len(data) > per_turn:
+                    content = data[:per_turn].decode("utf-8", "ignore")
+                kept.append({"role": t["role"], "content": content, "ts": t.get("ts") or _iso()})
+            if not kept:
+                continue
+            cost = sum(len(t["content"].encode("utf-8")) for t in kept)
+            if total + cost > self.cfg["content_bytes_per_conversation"]:
                 break
-            total += len(data)
-            turns.append({"role": role, "content": content, "ts": turn.get("ts") or _iso()})
+            total += cost
+            turns.extend(kept)
+            if len(turns) >= self.cfg["max_turns_per_sender"] * 2:
+                break
         if not turns:
             return None
-        return {"turns": turns, "last_seen": entry.get("last_seen") or _iso(), "bytes": total}
+        if not split_key(key):
+            return None
+        if _parse_iso(entry.get("last_seen")) is None:
+            # A hand-edited or wrong-type timestamp must not reach the sort in
+            # eviction, which runs after the candidate store is installed.
+            entry["last_seen"] = _iso()
+        return {"turns": turns, "last_seen": entry["last_seen"], "bytes": total, "seq": 0}
 
     def _persist_possible(self):
         """Can we durably write here? Decided once, and re-checked per write."""
@@ -286,12 +369,35 @@ class ConversationMemory:
                 return True
             if not self._persist_possible():
                 return False
+            # Telemetry belongs to a conversation that still exists. Keeping
+            # usage for conversations that were evicted or forgotten lets an
+            # unbounded side table grow outside max_conversations.
+            self._usage = {k: v for k, v in self._usage.items() if k in self._store}
             snapshot = {
                 "version": STORE_VERSION,
                 "saved_at": _iso(),
                 "conversations": self._store,
                 "usage": self._usage,
             }
+            # A write that a later start refuses to load is worse than a write
+            # that did not happen: the process would keep growing in memory and
+            # lose everything on restart. Trim the oldest conversations until the
+            # serialized form fits, then give up loudly rather than silently
+            # writing an unloadable file.
+            limit = self.cfg["max_store_bytes"]
+            while len(self._store) > 1 and len(self._serialised(snapshot)) > limit:
+                self._evict_locked(force_one=True)
+                snapshot["conversations"] = self._store
+                self._usage = {k: v for k, v in self._usage.items() if k in self._store}
+                snapshot["usage"] = self._usage
+                self._dirty = True
+            size = len(self._serialised(snapshot))
+            if size > limit:
+                self._warn("store-too-big-write")
+                self.log(f"\u26a0\ufe0f conversation memory: refusing to write {self.store_path}: "
+                         f"{size} bytes exceeds max_store_bytes={limit}; "
+                         f"memory stays in-process this run")
+                return False
             try:
                 directory = os.path.dirname(self.store_path) or "."
                 fd, tmp_path = tempfile.mkstemp(
@@ -310,6 +416,12 @@ class ConversationMemory:
                     pass
                 return False
 
+    @staticmethod
+    def _serialised(snapshot):
+        # Measured exactly as flush writes it, so the max_store_bytes decision
+        # is made on the byte count that will actually land on disk.
+        return json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8")
+
     # ------------------------------------------------------------------ turns
 
     def _trim_turn(self, text):
@@ -319,8 +431,14 @@ class ConversationMemory:
             return text
         return data[:limit].decode("utf-8", "ignore")
 
-    def record_turn(self, key, user_text, assistant_text, usage=None):
-        """Store one exchange. Returns True when stored."""
+    def record_turn(self, key, user_text, assistant_text, usage=None, expect_gen=None):
+        """Store one exchange. Returns True when stored.
+
+        ``expect_gen`` is the generation the caller read when it built its
+        request. If the conversation was forgotten (or the feature reset) in the
+        meantime, the generation has moved and this late write is dropped instead
+        of resurrecting deleted history.
+        """
         if not key or not self.enabled:
             return False
         user_text = self._trim_turn(user_text)
@@ -330,14 +448,28 @@ class ConversationMemory:
             return False
         added = len(user_text.encode("utf-8")) + len(assistant_text.encode("utf-8"))
         with self._lock:
-            entry = self._store.get(key) or {"turns": [], "last_seen": _iso(), "bytes": 0}
+            if expect_gen is not None and self._gen.get(key, 0) != expect_gen:
+                self._warn("stale-write")
+                return False
+            entry = self._store.get(key) or {
+                "turns": [], "last_seen": _iso(), "bytes": 0, "seq": 0}
             now = _iso()
+            self._seq += 1
+            entry["seq"] = self._seq
             turn_u = {"role": "user", "content": user_text, "ts": now}
             turn_a = {"role": "assistant", "content": assistant_text, "ts": now}
             entry["turns"].extend([turn_u, turn_a])
             entry["last_seen"] = now
             entry["bytes"] = entry.get("bytes", 0) + added
             self._enforce_caps_locked(entry)
+            if not entry["turns"]:
+                # The newest exchange alone does not fit the conversation byte
+                # cap: keep the conversation empty rather than storing half a
+                # pair, and do not count a turn nothing can ever replay.
+                self._store[key] = entry
+                self._dirty = True
+                self.flush()
+                return False
             self._store[key] = entry
             if usage:
                 self._usage[key] = {
@@ -353,26 +485,56 @@ class ConversationMemory:
         return True
 
     def _enforce_caps_locked(self, entry):
-        max_turns = self.cfg["max_turns_per_sender"]
+        """Trim to whole exchanges and recompute the byte total.
+
+        Trimming works in user/assistant pairs so an assistant answer can never
+        be left without the question that produced it, and it is allowed to drop
+        the *newest* pair when that pair alone exceeds the conversation cap.
+        Recomputing the total from the surviving turns keeps the recorded size
+        honest instead of drifting with subtraction.
+        """
+        max_pairs = self.cfg["max_turns_per_sender"]
         max_bytes = self.cfg["content_bytes_per_conversation"]
         turns = entry["turns"]
-        # Newest-first: drop from the front, which is the oldest turn.
-        while len(turns) > max_turns * 2:
-            dropped = turns.pop(0)
-            entry["bytes"] = max(0, entry.get("bytes", 0) - len(str(dropped.get("content", "")).encode("utf-8")))
-        while entry.get("bytes", 0) > max_bytes and len(turns) > 2:
-            dropped = turns.pop(0)
-            entry["bytes"] = max(0, entry.get("bytes", 0) - len(str(dropped.get("content", "")).encode("utf-8")))
-        entry["turns"] = turns
+        pairs = []
+        i = 0
+        while i + 1 < len(turns):
+            if turns[i].get("role") == "user" and turns[i + 1].get("role") == "assistant":
+                pairs.append([turns[i], turns[i + 1]])
+            i += 2
+        if len(turns) % 2 == 1 and turns[-1].get("role") == "user":
+            pairs.append([turns[-1]])  # question not yet answered
+        while len(pairs) > max_pairs:
+            pairs.pop(0)
+        total = sum(len(str(t.get("content", "")).encode("utf-8")) for pair in pairs for t in pair)
+        # Trim from the oldest end, but be willing to end up empty when the
+        # newest exchange alone is larger than the whole conversation budget.
+        while pairs and total > max_bytes:
+            total -= sum(len(str(t.get("content", "")).encode("utf-8")) for t in pairs.pop(0))
+        kept = [t for pair in pairs for t in pair]
+        entry["turns"] = kept
+        entry["bytes"] = sum(len(str(t.get("content", "")).encode("utf-8")) for t in kept)
 
-    def _evict_locked(self):
+    def _evict_locked(self, force_one=False):
+        """Drop least-recently-used conversations.
+
+        ``force_one`` drops one conversation even when max_conversations is not
+        the binding limit, which is what lets a write trim itself down to fit
+        max_store_bytes instead of looping forever on a limit nothing removes.
+        """
         limit = self.cfg["max_conversations"]
-        if len(self._store) <= limit:
-            return
-        ordered = sorted(self._store.items(), key=lambda kv: kv[1].get("last_seen", ""))
-        for key, _entry in ordered[: len(self._store) - limit]:
+        excess = len(self._store) - limit
+        if excess <= 0:
+            if not force_one or len(self._store) < 2:
+                return
+            excess = 1
+        ordered = sorted(self._store.items(),
+                         key=lambda kv: (int(kv[1].get("seq") or 0),
+                                         str(kv[1].get("last_seen") or "")))
+        for key, _entry in ordered[: excess]:
             self._store.pop(key, None)
             self._usage.pop(key, None)
+            self._gen[key] = self._gen.get(key, 0) + 1
         self._warn("store-evict")
 
     def _prune_locked(self, quiet=False):
@@ -399,11 +561,11 @@ class ConversationMemory:
         return len(dropped)
 
     def prune(self):
-        """Public entry for the idle/startup sweep."""
+        """Public entry for the idle/startup sweep. Persisted, not just in-memory."""
         with self._lock:
             dropped = self._prune_locked()
         if dropped:
-            self.flush()
+            self.flush(force=True)
         return dropped
 
     def messages_for(self, key, current_prompt, system_prompt=None):
@@ -416,6 +578,11 @@ class ConversationMemory:
         """
         if not key or not self.enabled:
             return []
+        if self._expired(key):
+            # A sweep runs hourly, so an expired conversation can otherwise be
+            # replayed for up to an hour after its deadline, and each replay
+            # refreshes last_seen so the sweep never expires it.
+            return []
         budget = (self.cfg["max_context_tokens"]
                   - self.cfg["output_reserve_tokens"]
                   - self.cfg["framing_overhead_tokens"]
@@ -426,6 +593,12 @@ class ConversationMemory:
         with self._lock:
             entry = self._store.get(key)
             turns = list(entry.get("turns", [])) if entry else []
+            if entry:
+                # Reading counts as use for least-recently-used eviction; without
+                # this a busy conversation with no completed answer can be evicted
+                # by quieter ones.
+                self._seq += 1
+                entry["seq"] = self._seq
         replay = [{"role": t["role"], "content": t["content"]}
                   for t in turns if t.get("role") in ("user", "assistant") and t.get("content")]
         cost = sum(estimate_tokens(t["content"]) for t in replay)
@@ -440,32 +613,67 @@ class ConversationMemory:
                 cost -= estimate_tokens(dropped["content"])
         return replay
 
+    def generation(self, key):
+        """Current generation of a conversation, for a later record_turn call."""
+        with self._lock:
+            return self._gen.get(key, 0)
+
+    def _expired(self, key):
+        """True when this conversation is past retention and should not replay."""
+        days = self.cfg["retention_days"]
+        cutoff = _utcnow().timestamp() - days * 86400
+        with self._lock:
+            entry = self._store.get(key)
+            if not entry:
+                return False
+            stamps = [_parse_iso(t.get("ts")) for t in entry.get("turns", [])]
+            stamps = [s for s in stamps if s]
+            last_seen = _parse_iso(entry.get("last_seen"))
+            newest = max([s.timestamp() for s in stamps] +
+                         ([last_seen.timestamp()] if last_seen else [0]))
+            return newest < cutoff
+
     def forget(self, key):
         """Remove one conversation. Returns True when something was removed."""
         with self._lock:
             existed = self._store.pop(key, None) is not None
             self._usage.pop(key, None)
+            self._gen[key] = self._gen.get(key, 0) + 1
             if existed:
                 self._dirty = True
         if existed:
             self.flush(force=True)
         return existed
 
-    def forget_sender(self, sender_id):
-        """Remove every conversation belonging to one sender id.
+    def forget_sender(self, network, sender_id, scopes=("dm",)):
+        """Remove conversations belonging to one network + sender id.
 
         Used by the user-facing forget command: a sender is entitled to clear
-        their own history across scopes without knowing the internal key shape.
+        their own history without knowing the internal key shape. Matching is
+        structured rather than a substring test, so an id that is a prefix of
+        another id, or a channel index that looks like part of an id, cannot
+        widen the match. ``scopes`` limits the delete to the caller's own
+        conversation scope: a DM forget must not clear another person's channel
+        history in a scope the requester does not belong to.
         Returns the number of conversations removed.
         """
         if not sender_id or not isinstance(sender_id, str):
             return 0
-        needle = f"|{sender_id.strip()}|"
+        # Accept either the store prefix or the radio name, so a caller cannot
+        # quietly match nothing by passing the other spelling.
+        network = {"mt": "mt", "mc": "mc",
+                   "meshtastic": "mt", "meshcore": "mc"}.get((network or "").lower())
+        if not network or not scopes:
+            return 0
+        principal = sender_id.strip()
         with self._lock:
-            keys = [k for k in self._store if needle in k]
+            keys = [k for k in self._store
+                    if principal_matches(k, network, principal)
+                    and (split_key(k) or ("", "", ""))[2] in scopes]
             for key in keys:
                 self._store.pop(key, None)
                 self._usage.pop(key, None)
+                self._gen[key] = self._gen.get(key, 0) + 1
             if keys:
                 self._dirty = True
         if keys:
@@ -476,6 +684,8 @@ class ConversationMemory:
         """Remove every conversation (operator action, e.g. feature disabled)."""
         with self._lock:
             count = len(self._store)
+            for key in list(self._store) + list(self._gen):
+                self._gen[key] = self._gen.get(key, 0) + 1
             self._store = {}
             self._usage = {}
             self._dirty = True

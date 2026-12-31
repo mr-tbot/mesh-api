@@ -87,7 +87,12 @@
     "max_turns_per_sender": 20,
     "max_conversations": 50,
     "include_channels": false,
-    "store_path": "data/conversation_memory.json"
+    "content_bytes_per_turn": 2000,
+    "content_bytes_per_conversation": 16000,
+    "output_reserve_tokens": 300,
+    "framing_overhead_tokens": 60,
+    "store_path": "data/conversation_memory.json",
+    "max_store_bytes": 512000
   },
 
   "firmware": {

@@ -2,29 +2,39 @@
 
 This is not a unit test of a helper: it imports mesh-api.py, feeds a message to
 ``parse_incoming_text`` exactly as the radio pipeline does, and inspects the HTTP
-body that the app actually POSTs to an OpenAI-compatible endpoint. Run it from a
-scratch directory so it writes its own config.json and data/ next to itself.
+body that the app actually POSTs to an OpenAI-compatible endpoint. Every check
+that claims isolation *requires* a request to have been sent: an assertion that
+passes because nothing was POSTed proves nothing, so channel checks configure a
+channel agent and then fail loudly if the request never arrives.
 
     python tests/integration_conversation_memory.py
 """
 
 import json
 import os
+import socket
 import sys
+import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-RUNDIR = os.path.join(ROOT, ".itrun")
 
 received = []
+pause = threading.Event()      # set to make the provider stall
+paused = threading.Event()     # set by the handler once it is stalled
+resume = threading.Event()     # released by the test
 
 
 class FakeAI(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length).decode("utf-8"))
+        if pause.is_set():
+            paused.set()
+            resume.wait(20)
         received.append(body)
         turn = len(received)
         payload = {
@@ -43,58 +53,74 @@ class FakeAI(BaseHTTPRequestHandler):
         pass
 
 
-def write_config():
-    src = os.path.join(ROOT, "commands_config.json")
-    dst = os.path.join(RUNDIR, "commands_config.json")
-    if os.path.exists(src):
-        with open(src, encoding="utf-8") as handle:
-            commands = json.load(handle)
-        for entry in commands.get("commands", []):
-            if str(entry.get("command", "")).lower() == "/ask":
-                entry.setdefault("ai_prompt", "{user_input}")
-                break
-        else:
-            commands.setdefault("commands", []).append(
-                {"command": "/ask", "description": "Ask the AI", "ai_prompt": "{user_input}"})
-        with open(dst, "w", encoding="utf-8") as handle:
-            json.dump(commands, handle, indent=2)
-    cfg = {
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def base_cfg(rundir, port, **memory):
+    mem = {"enabled": True, "store_path": os.path.join(rundir, "data", "conversation_memory.json"),
+           "retention_days": 7, "max_context_tokens": 400}
+    mem.update(memory)
+    return {
         "ai_provider": "openai_compatible",
-        "openai_compatible_url": "http://127.0.0.1:8099/v1",
+        "openai_compatible_url": f"http://127.0.0.1:{port}/v1",
         "openai_compatible_api_key": "test-key-not-a-secret",
         "openai_compatible_model": "test-model",
         "openai_compatible_timeout": 10,
         "meshtastic_enabled": False,
         "meshcore": {"enabled": False},
         "webui": {"host": "127.0.0.1", "auth": {"enabled": False}},
-        "memory": {
-            "enabled": True,
-            "store_path": os.path.join(RUNDIR, "data", "conversation_memory.json"),
-            "retention_days": 7,
-            "max_context_tokens": 400,
-        },
+        "reply_in_channels": True,
+        "ai_respond_on_longfast": True,
+        "channel_agents": {"1": {"agent": "ai"}},
+        "memory": mem,
     }
-    with open(os.path.join(RUNDIR, "config.json"), "w", encoding="utf-8") as handle:
+
+
+def write_config(rundir, port, cfg_over=None):
+    src = os.path.join(ROOT, "commands_config.json")
+    dst = os.path.join(rundir, "commands_config.json")
+    commands = {"commands": []}
+    if os.path.exists(src):
+        with open(src, encoding="utf-8") as handle:
+            commands = json.load(handle)
+    for entry in commands.get("commands", []):
+        if str(entry.get("command", "")).lower() == "/ask":
+            entry.setdefault("ai_prompt", "{user_input}")
+            break
+    else:
+        commands.setdefault("commands", []).append(
+            {"command": "/ask", "description": "Ask the AI", "ai_prompt": "{user_input}"})
+    with open(dst, "w", encoding="utf-8") as handle:
+        json.dump(commands, handle, indent=2)
+    cfg = base_cfg(rundir, port)
+    for key, value in (cfg_over or {}).items():
+        if value is None:
+            cfg.pop(key, None)
+        elif isinstance(value, dict) and isinstance(cfg.get(key), dict):
+            cfg[key].update(value)   # nested block: change only the keys named
+        else:
+            cfg[key] = value
+    with open(os.path.join(rundir, "config.json"), "w", encoding="utf-8") as handle:
         json.dump(cfg, handle, indent=2)
 
 
-def main():
-    os.makedirs(os.path.join(RUNDIR, "data"), exist_ok=True)
-    # Start every run from zero: leftover state from a previous run would make
-    # the "first request has no history" check meaningless.
-    for stale in os.listdir(RUNDIR):
-        path = os.path.join(RUNDIR, stale)
-        if os.path.isdir(path):
-            for leaf in os.listdir(path):
-                os.remove(os.path.join(path, leaf))
-        elif stale.endswith(".json") or stale.endswith(".log"):
-            os.remove(path)
-    write_config()
+def roles(body):
+    return [m["role"] for m in body["messages"]]
 
-    server = HTTPServer(("127.0.0.1", 8099), FakeAI)
+
+def main():
+    rundir = tempfile.mkdtemp(prefix="meshapi-it-memory-")
+    os.makedirs(os.path.join(rundir, "data"), exist_ok=True)
+    port = free_port()
+    write_config(rundir, port)
+
+    server = HTTPServer(("127.0.0.1", port), FakeAI)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    os.chdir(RUNDIR)
+    os.chdir(rundir)
     sys.path.insert(0, ROOT)
     app = __import__("mesh-api")
 
@@ -104,28 +130,39 @@ def main():
         checks.append((name, ok, detail))
         print(("PASS  " if ok else "FAIL  ") + name + (f"   {detail}" if detail else ""))
 
+    def dm(text, node="!dfffd31d"):
+        received.clear()
+        reply = app.parse_incoming_text(text, node, True, 0, network="meshtastic")
+        return reply, (received[-1] if received else None)
+
+    def ch(text, node="!dfffd31d", channel=1):
+        received.clear()
+        reply = app.parse_incoming_text(text, node, False, channel, network="meshtastic")
+        return reply, (received[-1] if received else None)
+
     # The feature is opt-in and must be off in a stock install.
     stock = json.load(open(os.path.join(ROOT, "config.json"), encoding="utf-8"))
     check("stock config.json does not enable memory", "memory" not in stock or
           not stock.get("memory", {}).get("enabled"))
 
+    # A caller cannot name a conversation scope directly.
+    try:
+        app.get_ai_response("x", memory_key="mt|!dfffd31d|dm")
+        check("get_ai_response accepts no raw memory_key", False, "keyword was accepted")
+    except TypeError as exc:
+        check("get_ai_response accepts no raw memory_key", "memory_key" in str(exc), str(exc))
+
     # 1. First DM from a node: one-shot payload, exactly as before.
-    received.clear()
-    app._request_ctx.routing = None
-    reply1 = app.parse_incoming_text("What is the tallest building?", "!dfffd31d", True, 0,
-                                     network="meshtastic")
-    body1 = received[-1]
-    roles1 = [m["role"] for m in body1["messages"]]
+    reply1, body1 = dm("What is the tallest building?")
     check("first DM reply came back", reply1 == "answer 1", f"reply={reply1!r}")
-    check("first request has no history", roles1 == ["system", "user"], f"roles={roles1}")
+    check("first request has no history", body1 and roles(body1) == ["system", "user"],
+          f"roles={roles(body1) if body1 else None}")
 
     # 2. Follow-up from the same node: the earlier exchange must be replayed.
-    reply2 = app.parse_incoming_text("How tall is it?", "!dfffd31d", True, 0, network="meshtastic")
-    body2 = received[-1]
-    roles2 = [m["role"] for m in body2["messages"]]
+    _reply2, body2 = dm("How tall is it?")
     contents2 = [m["content"] for m in body2["messages"]]
     check("second request replays the first exchange",
-          roles2 == ["system", "user", "assistant", "user"], f"roles={roles2}")
+          roles(body2) == ["system", "user", "assistant", "user"], f"roles={roles(body2)}")
     check("replayed text is the real first exchange",
           "What is the tallest building?" in contents2[1] and contents2[2] == "answer 1",
           f"contents={contents2[1:3]}")
@@ -140,59 +177,138 @@ def main():
           os.path.exists(app.conversation_memory.store_path), app.conversation_memory.store_path)
 
     # 3. A different node must not see the first node's conversation.
-    received.clear()
-    app.parse_incoming_text("What was I just asking?", "!00000002", True, 0, network="meshtastic")
-    roles3 = [m["role"] for m in received[-1]["messages"]]
-    check("other node gets no history", roles3 == ["system", "user"], f"roles={roles3}")
+    _r3, body3 = dm("What was I just asking?", node="!00000002")
+    check("other node gets no history", body3 and roles(body3) == ["system", "user"],
+          f"roles={roles(body3) if body3 else None}")
 
-    # 4. A channel message from the same node stays stateless by default.
+    # 4. A call that is not handling a message must stay stateless even though it
+    #    runs on the same thread that just served a DM. This is the leak the
+    #    thread-local context used to allow.
     received.clear()
-    app.parse_incoming_text("anything on the channel?", "!dfffd31d", False, 1, network="meshtastic")
-    if received:
-        roles4 = [m["role"] for m in received[-1]["messages"]]
-        check("channel message gets no history by default", roles4 == ["system", "user"],
-              f"roles={roles4}")
-    else:
-        check("channel message suppressed by reply gate (no history either)", True)
-
-    # 5. A private turn must not surface in a channel reply when channels are on.
-    app.conversation_memory.cfg["include_channels"] = True
-    received.clear()
-    app.parse_incoming_text("channel follow-up", "!dfffd31d", False, 1, network="meshtastic")
+    raw = app.get_ai_response("who is the prime minister of norway?")
+    check("context-free call still reaches the model", bool(received), f"reply={raw!r}")
     if received:
         blob = json.dumps(received[-1]["messages"])
-        check("private DM text absent from a channel request",
-              "tallest building" not in blob, blob[:160])
-    else:
-        check("channel reply gated (no leak possible)", True)
+        check("context-free call carries no DM history",
+              roles(received[-1]) == ["system", "user"] and "tallest building" not in blob,
+              f"roles={roles(received[-1])} blob={blob[:120]}")
+    check("context-free call records nothing",
+          app.conversation_memory.stats()["turns"] == 6   # 2 DM + 1 other-node DM, unchanged
+          and "mt|!dfffd31d|dm" in app.conversation_memory._store
+          and len(app.conversation_memory.messages_for("mt|!dfffd31d|dm", "x")) == 4,
+          json.dumps(app.conversation_memory.stats()))
 
-    # 6. A custom ai_prompt command in the same DM carries the DM context.
-    received.clear()
-    app.parse_incoming_text("/ask one more thing", "!dfffd31d", True, 0, network="meshtastic")
-    if received:
-        roles6 = [m["role"] for m in received[-1]["messages"]]
-        check("custom ai_prompt command reuses the DM conversation", "assistant" in roles6,
-              f"roles={roles6}")
-    else:
-        check("custom ai_prompt command reached the model", False, "no request recorded")
+    # 5. Channel with an agent and channel memory off: the request must be sent,
+    #    and it must carry no history of the private conversation.
+    _r5, body5 = ch("anything on the channel?")
+    check("channel agent request was actually sent", bool(body5), "no request recorded")
+    if body5:
+        check("channel message gets no history while include_channels is off",
+              roles(body5) == ["system", "user"], f"roles={roles(body5)}")
+        check("private DM text absent from that channel request",
+              "tallest building" not in json.dumps(body5["messages"]),
+              json.dumps(body5["messages"])[:160])
 
-    # 7. Forgetting works from the store the app is using.
-    received.clear()
-    reply = app.parse_incoming_text("/forget", "!dfffd31d", True, 0, network="meshtastic")
-    check("/forget command clears the sender's turns",
-          "Cleared 1" in (reply or "") and
-          app.conversation_memory.messages_for("mt|!dfffd31d|dm", "x") == [] and
-          app.conversation_memory.messages_for("mt|!00000002|dm", "x") != [],
-          f"reply={reply!r}")
-    received.clear()
-    app.parse_incoming_text("and now?", "!dfffd31d", True, 0, network="meshtastic")
-    roles7 = [m["role"] for m in received[-1]["messages"]]
-    check("after /forget the conversation starts over", roles7 == ["system", "user"],
-          f"roles={roles7}")
+    # 6. With channels opted in, the channel gets its own memory and still no DM.
+    app.conversation_memory.cfg["include_channels"] = True
+    _r6a, body6a = ch("channel question one")
+    check("channel scope now records a conversation",
+          app.conversation_memory.messages_for("mt|!dfffd31d|ch1", "x") != [],
+          json.dumps(list(app.conversation_memory._store)))
+    _r6b, body6b = ch("channel question two")
+    check("second channel request replays the channel exchange",
+          body6b and roles(body6b) == ["system", "user", "assistant", "user"],
+          f"roles={roles(body6b) if body6b else None}")
+    if body6b:
+        blob = json.dumps(body6b["messages"])
+        check("channel replay contains only channel text",
+              "channel question one" in blob and "tallest building" not in blob, blob[:200])
+    _r6c, body6c = dm("back to the DM please")
+    check("DM request does not gain channel turns",
+          body6c and "channel question one" not in json.dumps(body6c["messages"]),
+          json.dumps(body6c["messages"])[:200] if body6c else "no request")
 
-    # 8. The idle sweep the monitor thread runs is safe on an empty and a
-    #    populated store.
+    # 7. A custom ai_prompt command in the same DM carries the DM context.
+    _r7, body7 = dm("/ask one more thing")
+    check("custom ai_prompt command reached the model", bool(body7), "no request recorded")
+    check("custom ai_prompt command reuses the DM conversation",
+          body7 and "assistant" in roles(body7), f"roles={roles(body7) if body7 else None}")
+
+    # 8. /forget on a shared channel is refused: the sender id there is not an
+    #    authenticated identity, and the reply would confirm history exists.
+    reply8, _b8 = ch("/forget")
+    check("/forget refused on a channel", "direct message" in (reply8 or "").lower(),
+          f"reply={reply8!r}")
+
+    # 9. /forget from a DM clears that sender, acknowledges without counts.
+    reply9, _b9 = dm("/forget")
+    check("/forget from a DM clears only that sender",
+        app.conversation_memory.messages_for("mt|!dfffd31d|dm", "x") == []
+        and app.conversation_memory.messages_for("mt|!00000002|dm", "x") != [],
+        f"reply={reply9!r}")
+    check("/forget acknowledgement carries no counts",
+          reply9 is not None and not any(d.isdigit() for d in reply9), f"reply={reply9!r}")
+    _r9b, body9b = dm("and now?")
+    check("after /forget the conversation starts over",
+          body9b and roles(body9b) == ["system", "user"], f"roles={roles(body9b) if body9b else None}")
+
+    # 10. /forget while the provider is still answering must not be undone by the
+    #     late write from the in-flight request.
+    dm("question that will be forgotten mid-flight")
+    key = "mt|!dfffd31d|dm"
+    gen_before = app.conversation_memory.generation(key)
+    pause.set()
+    worker = threading.Thread(target=lambda: app.parse_incoming_text(
+        "stalled question", "!dfffd31d", True, 0, network="meshtastic"), daemon=True)
+    worker.start()
+    paused.wait(10)
+    app.parse_incoming_text("/forget", "!dfffd31d", True, 0, network="meshtastic")
+    resume.set()
+    worker.join(15)
+    pause.clear()
+    paused.clear()
+    resume.clear()
+    check("late answer cannot resurrect forgotten history",
+          app.conversation_memory.messages_for(key, "x") == []
+          and app.conversation_memory.generation(key) != gen_before,
+          json.dumps(app.conversation_memory.messages_for(key, "x")))
+
+    # 11. The idle sweep the monitor thread runs is safe on an empty and a
+    #     populated store.
     check("idle prune sweep is safe", app.conversation_memory.prune() >= 0)
+
+    # 12. A second install with memory off must not intercept /forget and must not
+    #     open a store at all.
+    rundir2 = tempfile.mkdtemp(prefix="meshapi-it-memory-off-")
+    os.makedirs(os.path.join(rundir2, "data"), exist_ok=True)
+    port2 = free_port()
+    write_config(rundir2, port2, {"memory": {"enabled": False}})
+    server2 = HTTPServer(("127.0.0.1", port2), FakeAI)
+    threading.Thread(target=server2.serve_forever, daemon=True).start()
+    app2 = None
+    try:
+        os.chdir(rundir2)
+        sys.modules.pop("mesh-api", None)
+        app2 = __import__("mesh-api")
+        check("memory-off install has no store object", app2.conversation_memory is None,
+              repr(app2.conversation_memory))
+        received.clear()
+        reply_off = app2.parse_incoming_text("/forget", "!dfffd31d", True, 0, network="meshtastic")
+        check("memory-off install does not answer /forget as a built-in",
+              "stored" not in (reply_off or "").lower() and "Cleared" not in (reply_off or ""),
+              f"reply={reply_off!r}")
+    except Exception as exc:  # noqa: BLE001
+        check("memory-off install imports cleanly", False, f"{exc.__class__.__name__}: {exc}")
+    finally:
+        server2.shutdown()
+        if app2 is not None:
+            try:
+                app2.conversation_memory and app2.conversation_memory.flush()
+            except Exception:
+                pass
+    sys.modules.pop("mesh-api", None)
+    os.chdir(ROOT)
+    time.sleep(0.1)
 
     failed = [name for name, ok, _ in checks if not ok]
     print(f"\n{len(checks) - len(failed)}/{len(checks)} integration checks passed")
