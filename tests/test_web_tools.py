@@ -385,3 +385,83 @@ class WebToolsTests(unittest.TestCase):
             {'title': 't', 'href': 'https://example.test/', 'body': 'xxxx'},
         ])
         self.assertIsInstance(json.loads(results[1]), list)
+
+
+class ProgressNoticeTests(unittest.TestCase):
+    """The one "still working" note a searched turn sends, and when it does not.
+
+    A searched turn costs a model call, a search and a second model call. On a
+    radio that wait is indistinguishable from a dropped message, so the caller is
+    allowed one courtesy line at the moment work becomes certain. Two failure
+    shapes matter here: firing on a turn that never searches, which puts noise on
+    a shared channel, and firing more than once, which is the same noise doubled.
+    """
+
+    def setUp(self):
+        self.clock = Clock()
+        self.events = []
+
+    def search(self, query, **kwargs):
+        self.events.append('search')
+        return [{'title': 'Colorado', 'href': 'https://example.test/news', 'body': 'News.'}]
+
+    def progress(self):
+        self.events.append('progress')
+
+    def runner(self, **options):
+        return WebTools(WebToolsConfig(enabled=True, **options), search=self.search,
+                        clock=self.clock)
+
+    def complete(self, runner, post, **kwargs):
+        options = dict(allow_tools=True, network='meshtastic', sender_id='!deadbeef',
+                       on_progress=self.progress)
+        options.update(kwargs)
+        return runner.complete(copy.deepcopy(BASELINE), post, timeout=60, **options)
+
+    def test_notice_precedes_the_first_search(self):
+        # Order is the point: the note has to land before the sender starts
+        # wondering, which means before the search rather than after the answer.
+        post = Transport(answer(calls=[call('a')]), answer('Searched answer.'))
+        self.assertEqual(self.complete(self.runner(max_tool_calls=1), post),
+                         'Searched answer.')
+        self.assertEqual(self.events, ['progress', 'search'])
+
+    def test_direct_answer_sends_nothing(self):
+        # A model that answers from memory has not started a research task, so a
+        # note here would be noise on every ordinary message.
+        post = Transport(answer('Known answer.'))
+        self.assertEqual(self.complete(self.runner(max_tool_calls=1), post), 'Known answer.')
+        self.assertEqual(self.events, [])
+
+    def test_notice_fires_once_across_several_rounds(self):
+        post = Transport(answer(calls=[call('a')]), answer(calls=[call('b')]),
+                         answer('Done.'))
+        self.assertEqual(self.complete(self.runner(max_tool_calls=2, max_tool_rounds=2), post),
+                         'Done.')
+        self.assertEqual(self.events, ['progress', 'search', 'search'])
+
+    def test_no_notice_when_tools_are_not_requested(self):
+        post = Transport(answer('Plain.'))
+        out = self.complete(self.runner(max_tool_calls=1), post, allow_tools=False,
+                            on_progress=self.progress)
+        self.assertEqual(out, 'Plain.')
+        self.assertEqual(self.events, [])
+
+    def test_failing_notice_does_not_cost_the_answer(self):
+        def broken():
+            self.events.append('progress')
+            raise RuntimeError('radio went away mid-notice')
+
+        post = Transport(answer(calls=[call('a')]), answer('Still answered.'))
+        out = self.complete(self.runner(max_tool_calls=1), post, on_progress=broken)
+        self.assertEqual(out, 'Still answered.')
+        self.assertEqual(self.events, ['progress', 'search'])
+
+    def test_no_notice_when_a_call_is_rejected_before_running(self):
+        # A malformed batch returns before any search runs, so there is no work to
+        # announce and the sender gets the failure note instead.
+        bad = {'id': 'x', 'type': 'function', 'function': {'name': 'web_search',
+                                                           'arguments': 'not json'}}
+        post = Transport(answer(calls=[bad]))
+        self.complete(self.runner(max_tool_calls=1), post)
+        self.assertEqual(self.events, [])

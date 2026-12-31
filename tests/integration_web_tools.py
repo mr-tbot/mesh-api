@@ -26,6 +26,10 @@ bodies = []        # request bodies the app POSTed to the model
 paths = []         # every URL path the endpoint saw, in order
 redirects_sent = []  # every 302 this endpoint actually issued, with its path
 redirect_mode = {"on": False}   # when set, the tool round answers 302
+# When set, the endpoint answers in text on the first POST. This is the "ordinary
+# chat" shape: a question the model answers from memory, which must not produce a
+# research progress note.
+plain_mode = {"on": False}
 
 
 class ScriptedAI(BaseHTTPRequestHandler):
@@ -48,6 +52,20 @@ class ScriptedAI(BaseHTTPRequestHandler):
             self.end_headers()
             return
         turn = len(bodies)
+        if plain_mode["on"]:
+            message = {"role": "assistant", "content": "Answered without searching."}
+            payload = {
+                "choices": [{"message": message, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 6,
+                          "total_tokens": 46},
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if turn == 1 or (turn > 1 and not _tool_result_seen(body)):
             message = {
                 "role": "assistant",
@@ -200,11 +218,13 @@ def main():
 
     # 1. A DM gets the tool loop, and the answer reaches the radio.
     reset()
-    handed_off = app.parse_incoming_text("how high is Denver?", "!dfffd31d", True, 0,
+    handed_off = app.parse_incoming_text("how high is Denver?", "!11223344", True, 0,
                                         network="meshtastic")
     check("DM answer was handed to the worker, not sent inline",
           handed_off is app.WEB_TOOLS_ASYNC, repr(handed_off))
-    check("worker replied on the radio path", wait_for_replies(app, 1), f"sent={sent}")
+    # Two messages now: the progress note, then the searched answer. Waiting for one
+    # would return the moment the note lands and read the arrays mid-turn.
+    check("worker replied on the radio path", wait_for_replies(app, 2), f"sent={sent}")
     check("search ran through the injected backend", searches == ["denver elevation"],
           str(searches))
     check("two model requests: the call, then the answer", len(bodies) == 2, str(len(bodies)))
@@ -226,16 +246,22 @@ def main():
     check("search text was not replayed as instructions",
           all(m["role"] != "system" for m in second["messages"][2:]), str(roles))
     check("radio reply is the searched answer",
-          sent and "5,280 feet" in sent[0], str(sent))
+          len(sent) >= 2 and "5,280 feet" in sent[-1], str(sent))
+    check("a searching DM gets exactly one progress note, ahead of the answer",
+          len(sent) == 2 and "looking that up" in sent[0] and "5,280 feet" in sent[1],
+          str(sent))
+    check("the progress note carries the AI marker like any other bot output",
+          len(sent) >= 1 and sent[0].startswith(app.AI_PREFIX_TAG), repr(sent[:1]))
 
     # 2. A sender over web_tools.per_sender_per_minute (2 here) is refused.
     reset()
     replies = []
     for i in range(3):
-        replies.append(app.parse_incoming_text(f"search {i}", "!dfffd31d", True, 0,
+        replies.append(app.parse_incoming_text(f"search {i}", "!11223344", True, 0,
                                                network="meshtastic"))
     deadline = time.monotonic() + 8
-    while len(sent) < 3 and time.monotonic() < deadline:
+    # Two admitted searches, each a progress note plus an answer.
+    while len(sent) < 4 and time.monotonic() < deadline:
         real_sleep(0.05)
     texts = " | ".join([r for r in replies if isinstance(r, str)] + sent)
     check("requests beyond the limit are refused", "busy" in texts.lower()
@@ -246,7 +272,7 @@ def main():
 
     # 3. A channel message gets no tools by default.
     reset()
-    app.parse_incoming_text("how high is Denver?", "!dfffd31d", False, 1, network="meshtastic")
+    app.parse_incoming_text("how high is Denver?", "!11223344", False, 1, network="meshtastic")
     real_sleep(0.4)
     check("channel request advertises no tools", bool(bodies) and "tools" not in bodies[0],
           json.dumps(bodies[0])[:160] if bodies else "no request made")
@@ -256,11 +282,11 @@ def main():
     # 4. A caller with no message context (the MCP/Telegram shape) never gets
     #    tools, even right after a DM that did, and even when it asks for them.
     reset()
-    app.parse_incoming_text("how high is Denver?", "!dfffd31d", True, 0, network="meshtastic")
-    wait_for_replies(app, 1)
+    app.parse_incoming_text("how high is Denver?", "!11223344", True, 0, network="meshtastic")
+    wait_for_replies(app, 2)
     reset()
     out = app.get_ai_response("what is the elevation of Denver?", allow_tools=True,
-                              sender_id="!dfffd31d", network="meshtastic")
+                              sender_id="!11223344", network="meshtastic")
     check("sender-less get_ai_response advertises no tools",
           bool(bodies) and "tools" not in bodies[0],
           json.dumps(bodies[0])[:160] if bodies else "no request made")
@@ -273,7 +299,7 @@ def main():
     app._setup_web_tools()
     check("web tools go back to disabled", app.WEB_TOOLS_STATUS == "disabled"
           and app.web_tools is None, app.WEB_TOOLS_STATUS)
-    reply = app.parse_incoming_text("plain question", "!dfffd31d", True, 0, network="meshtastic")
+    reply = app.parse_incoming_text("plain question", "!11223344", True, 0, network="meshtastic")
     check("disabled config answers inline", isinstance(reply, str), repr(reply))
     check("disabled config sends the unchanged body",
           len(bodies) == 1 and "tools" not in bodies[0]
@@ -340,6 +366,90 @@ def main():
           f"reply={got_reply} sent={sent}")
     check("a redirected tool round cannot answer with text from the redirect target",
           all("REDIRECT-TARGET" not in s for s in sent), f"sent={sent}")
+
+    # 8. The progress note. It exists because a searched turn is silent for the
+    #    length of a model call, a search and a second model call, and silence is
+    #    also what a dropped message looks like. The three things worth pinning are
+    #    that ordinary chat stays silent, that the switch works, and that the note
+    #    never goes out through an interface that was replaced mid-turn.
+    wait_for_idle(app, timeout=10.0)
+    reset()
+    plain_mode["on"] = True
+    app.parse_incoming_text("what is your name?", "!0000000e", True, 0, network="meshtastic")
+    got_plain = wait_for_replies(app, 1, timeout=6.0)
+    plain_mode["on"] = False
+    check("an answer the model gives from memory sends no progress note",
+          got_plain and len(sent) == 1 and "looking that up" not in sent[0], str(sent))
+
+    reset()
+    app.WEB_TOOLS_CONFIG["progress_notice"] = False
+    app.parse_incoming_text("how high is Denver?", "!0000000f", True, 0, network="meshtastic")
+    answered_off = wait_for_replies(app, 1, timeout=6.0)
+    app.WEB_TOOLS_CONFIG["progress_notice"] = True
+    check("progress_notice false drops the note and keeps the searched answer",
+          answered_off and all("looking that up" not in s for s in sent), str(sent))
+
+    # The stale-interface case is driven directly: timing a radio reconnect to land
+    # between the search and the note is not reproducible, and the guard is a
+    # property of the captured context rather than of the turn.
+    reset()
+    stale = app._MessageCtx(network="meshtastic", sender_id="!00000010", is_direct=True,
+                            channel_idx=0, reply_to_ts=1, reply_target=None,
+                            send_gen=app.mesh_interface_send_gen - 1)
+    app._send_search_notice(stale)
+    check("a progress note is not sent through an interface that was replaced",
+          not sent, str(sent))
+    live = app._MessageCtx(network="meshtastic", sender_id="!00000010", is_direct=True,
+                           channel_idx=0, reply_to_ts=1, reply_target=None,
+                           send_gen=app.mesh_interface_send_gen)
+    app._send_search_notice(live)
+    check("a progress note on a live interface reaches the asking DM",
+          len(sent) == 1 and sent[0].startswith(app.AI_PREFIX_TAG)
+          and "looking that up" in sent[0], str(sent))
+    check("no note is built for a caller that has no message to answer",
+          app._search_progress_callback(None) is None)
+    # A quoted boolean means off to the operator who wrote it, and the documented
+    # default is on, so the reading rule here has to match the one used for the
+    # scope flags rather than bool("false").
+    app.WEB_TOOLS_CONFIG["progress_notice"] = "false"
+    check("a quoted progress_notice falls back to the documented default",
+          app._search_progress_callback(live) is not None)
+    app.WEB_TOOLS_CONFIG["progress_notice"] = False
+    check("a real false progress_notice builds no callback",
+          app._search_progress_callback(live) is None)
+    app.WEB_TOOLS_CONFIG["progress_notice"] = True
+
+    # 9. The settings page. There is no browser in this suite, so these are source
+    #    pins on the page the app serves: the fields exist, they are wired in both
+    #    directions, and the form cannot quietly narrow the feature or delete the
+    #    tuning keys it does not show. They are pinned against the code's own
+    #    defaults so the two cannot drift apart.
+    src = open(os.path.join(ROOT, "mesh-api.py"), encoding="utf-8").read()
+    for cid, default_on in (("cfg_web_tools_enabled", False), ("cfg_web_tools_allow_dms", True),
+                            ("cfg_web_tools_allow_channels", False),
+                            ("cfg_web_tools_progress_notice", True)):
+        wire = f"wt.{cid.split('cfg_web_tools_')[1]}"
+        check(f"settings page carries {cid}",
+              f'<input type="checkbox" id="{cid}">' in src
+              and f"setCfgVal('{cid}'" in src and f"cfgVal('{cid}')" in src,
+              wire)
+    check("the form shows each switch at the default the code uses",
+          "wt.enabled === true" in src and "wt.allow_dms !== false" in src
+          and "wt.allow_channels === true" in src
+          and "wt.progress_notice !== false" in src
+          and app._WEB_TOOLS_BOOL_DEFAULTS["allow_dms"] is True
+          and app._WEB_TOOLS_BOOL_DEFAULTS["allow_channels"] is False
+          and app._WEB_TOOLS_BOOL_DEFAULTS["progress_notice"] is True)
+    check("saving the form keeps web_tools keys it has no field for",
+          "cfg.web_tools = Object.assign({}, (_loadedConfig && _loadedConfig.web_tools) || {}"
+          in src)
+    check("the shipped config carries progress_notice as a real boolean",
+          isinstance(stock.get("web_tools", {}).get("progress_notice"), bool),
+          repr(stock.get("web_tools", {}).get("progress_notice")))
+    req_lines = [line.strip() for line in
+                 open(os.path.join(ROOT, "requirements.txt"), encoding="utf-8").read().splitlines()]
+    check("requirements installs ddgs instead of leaving it to the operator",
+          any(line.startswith("ddgs>=") for line in req_lines if not line.startswith("#")))
 
     failed = [name for name, ok, _ in checks if not ok]
     print(f"\n{len(checks) - len(failed)}/{len(checks)} integration checks passed")

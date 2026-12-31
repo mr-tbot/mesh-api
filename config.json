@@ -70,6 +70,7 @@
     "endpoints": [],
     "allow_dms": true,
     "allow_channels": false,
+    "progress_notice": true,
     "max_tool_calls": 2,
     "max_tool_rounds": 2,
     "max_results": 5,

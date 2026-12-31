@@ -14,9 +14,17 @@ meshcore==2.3.19
 # do not need this. Uncomment to enable on-device flashing:
 # esptool>=4.7.0
 
-# Optional: web_search tool calling (web_tools.enabled=true in config.json).
-# Search only for now: trafilatura is deliberately NOT listed because its
-# dependency chain (htmldate -> dateparser -> regex) declares a GPL-incompatible
-# CNRI license, which blocks shipping it inside this GPL-3 image until the
-# maintainers clear it. Uncomment to enable web_search on your own install:
-# ddgs>=9.16.0
+# web_search tool calling (mesh-api.py + web_tools.py). The feature stays off until
+# web_tools.enabled is true, but the package is installed rather than commented out:
+# a switch on the settings page that does nothing until someone edits a requirements
+# file is a feature nobody turns on, and an ImportError on first use is a bad first
+# experience. Cost, so the maintainers can weigh it: about 33 MB installed, almost
+# all of it the lxml and primp binaries. Licenses are clean for this image (ddgs MIT,
+# click BSD-3-Clause, lxml BSD-3-Clause, primp MIT).
+ddgs>=9.16.0
+
+# Web page reading is not implemented, and trafilatura is deliberately NOT listed:
+# its dependency chain (htmldate -> dateparser -> regex) declares a CNRI license
+# that does not combine with this GPL-3 image, so a fetch tool needs an extractor
+# chosen first. Search and reading a page are different features and do not have to
+# share a dependency.

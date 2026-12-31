@@ -572,13 +572,15 @@ _WEB_TOOLS_PROVIDER_ROUTES = {
 }
 # Keys the web_tools block understands beyond WebToolsConfig itself. Anything
 # else is a typo worth reporting rather than silently ignoring.
-_WEB_TOOLS_EXTRA_KEYS = ("enabled", "endpoints", "allow_dms", "allow_channels", "max_queue")
+_WEB_TOOLS_EXTRA_KEYS = ("enabled", "endpoints", "allow_dms", "allow_channels",
+                       "progress_notice", "max_queue")
 # Switches that must be a real JSON boolean. bool("false") is True in Python, so a
 # quoted "false" from a hand-edited config would otherwise enable a feature the
 # operator meant to turn off, which is exactly the kind of surprise that makes a
 # radio bot do something nobody agreed to.
-_WEB_TOOLS_BOOL_KEYS = ("enabled", "allow_dms", "allow_channels")
-_WEB_TOOLS_BOOL_DEFAULTS = {"enabled": False, "allow_dms": True, "allow_channels": False}
+_WEB_TOOLS_BOOL_KEYS = ("enabled", "allow_dms", "allow_channels", "progress_notice")
+_WEB_TOOLS_BOOL_DEFAULTS = {"enabled": False, "allow_dms": True, "allow_channels": False,
+                          "progress_notice": True}
 # Bounds the operator cannot push past, whatever config.json says.
 # max_queue: the documented range is 1..32. Values outside it are clamped rather
 # than rejected. A written 0 is clamped up to 1 because Queue(maxsize=0) is an
@@ -2072,6 +2074,61 @@ def _deliver_ai_reply(ctx, text):
         print(f"⚠️ Web tools reply failed: {e}")
 
 
+# Sent once, to the asking message only, while a search is still running. The
+# wording is a constant rather than a config string: it is raw radio traffic, it
+# has to stay short enough to fit one 200-byte packet beside its marker, and a
+# configurable version invites a per-install tuning debate nobody asked for. It is
+# deliberately not model output, so a sender can tell "working" from "answered".
+WEB_TOOLS_PROGRESS_TEXT = "One moment, looking that up."
+
+
+def _send_search_notice(ctx):
+    """Tell the asking radio that a searched answer is on its way.
+
+    Exists because a searched turn costs a model call, a search and a second model
+    call, and the sender sees nothing at all during that time. Silence is also what
+    a dropped, refused or rate-limited message looks like, so a long wait on its own
+    teaches the operator that the bot is unreliable, which is worse than saying
+    nothing about it. Sent once per request, on the captured context, and never on
+    the receive thread: the whole turn already runs on the web worker.
+
+    No anti-collision sleep here, unlike a real answer. The notice is one short
+    packet and the answer that follows it is delayed by the usual 10s, so the pair
+    is already spaced.
+    """
+    if ctx is None:
+        return
+    network, sender_id = ctx.network, ctx.sender_id
+    is_direct, channel_idx = ctx.is_direct, ctx.channel_idx
+    if (network in ("meshtastic", "both")
+            and ctx.send_gen != mesh_interface_send_gen):
+        print("[Warning] Dropping a search progress notice: the Meshtastic radio "
+              "reconnected while the request was running.")
+        network = "meshcore" if network == "both" else None
+        if network is None:
+            return
+    try:
+        ai_out = add_ai_prefix(WEB_TOOLS_PROGRESS_TEXT)
+        log_message(AI_NODE_NAME, ai_out, reply_to=ctx.reply_to_ts, network=network)
+        dispatch_response(network, ai_out, is_direct, sender_id, channel_idx,
+                          ctx.reply_target)
+    except Exception as e:
+        print(f"⚠️ Search progress notice failed: {e}")
+
+
+def _search_progress_callback(ctx):
+    """The on_progress hook for one turn, or None when there is nothing to tell.
+
+    The switch is read here rather than inside web_tools: that module owns the turn
+    budget and must not grow another opinion about radio policy, and a caller with no
+    captured context (MCP, Telegram, WebUI) has no message to answer, so it gets no
+    notice whatever the config says.
+    """
+    if ctx is None or not _web_tools_config_flag("progress_notice", True):
+        return None
+    return lambda: _send_search_notice(ctx)
+
+
 # Bad booleans are reported, but reported once per spelling. The scope flags are
 # consulted for every message that reaches the AI path, so an unbounded warning
 # here turns one typo in config.json into a line of log per radio message, which
@@ -2224,7 +2281,8 @@ def _web_tools_scope_allows(ctx):
 
 
 def _complete_with_web_tools(prompt, route, provider_label, timeout,
-                             allow_tools, network, sender_id, usage_out=None):
+                             allow_tools, network, sender_id, usage_out=None,
+                             progress=None):
     # network/sender_id are here for the admission counters only; the routing
     # decision was already made from the immutable _MessageCtx by the caller.
     """Send this request through web_tools.complete().
@@ -2268,7 +2326,8 @@ def _complete_with_web_tools(prompt, route, provider_label, timeout,
 
     return web_tools.complete(payload, post, timeout=eff_timeout,
                               allow_tools=allow_tools, network=network,
-                              sender_id=sender_id, usage=usage_out)
+                              sender_id=sender_id, usage=usage_out,
+                              on_progress=progress)
 
 
 def _web_queue_maxsize():
@@ -2514,7 +2573,8 @@ def _ai_for_message(prompt, sender_id, network, allow_tools=False, ctx=None):
 
     def job():
         return _complete_with_web_tools(prompt, route, (AI_PROVIDER or "ai"), None,
-                                        True, network, sender_id)
+                                        True, network, sender_id,
+                                        progress=_search_progress_callback(ctx))
 
     def reply(text):
         _deliver_ai_reply(ctx, text or "🤖 [No AI response]")
@@ -2540,7 +2600,8 @@ def _ai_for_channel_agent(prompt, sender_id, ctx, provider=None, endpoint=None):
 
     def job():
         return _complete_with_web_tools(prompt, route, endpoint or provider or (AI_PROVIDER or "ai"),
-                                        None, True, ctx.network, sender_id)
+                                        None, True, ctx.network, sender_id,
+                                        progress=_search_progress_callback(ctx))
 
     def reply(answer):
         _deliver_ai_reply(ctx, answer or "🤖 [No AI response]")
@@ -2570,7 +2631,8 @@ def get_ai_response(prompt, provider=None, endpoint=None, sender_id=None,
     if route is not None and allow_tools:
         return _complete_with_web_tools(prompt, route,
                                         endpoint or (provider or AI_PROVIDER or "ai"),
-                                        timeout, True, network, sender_id)
+                                        timeout, True, network, sender_id,
+                                        progress=_search_progress_callback(ctx))
     if endpoint:
         return send_to_named_endpoint(endpoint, prompt)
     prov = (provider or AI_PROVIDER or "").lower()
@@ -6835,6 +6897,16 @@ def dashboard():
       setCfgVal('cfg_mcp_auth_token', mcp.auth_token);
       setCfgVal('cfg_mcp_allow_emergency', mcp.allow_emergency);
       setCfgVal('cfg_mcp_rate_limit_per_min', mcp.rate_limit_per_min);
+      // Web search tool calling. Scope flags default the same way the code does:
+      // direct messages on, channels off, progress note on. Reading them with
+      // !== / === rather than plain truthiness is what makes an absent key show the
+      // documented default in the form instead of an empty box that would save as
+      // false and quietly narrow the feature.
+      const wt = cfg.web_tools || {};
+      setCfgVal('cfg_web_tools_enabled', wt.enabled === true);
+      setCfgVal('cfg_web_tools_allow_dms', wt.allow_dms !== false);
+      setCfgVal('cfg_web_tools_allow_channels', wt.allow_channels === true);
+      setCfgVal('cfg_web_tools_progress_notice', wt.progress_notice !== false);
       // WebUI access control (v0.7.6.0)
       const wu = cfg.webui || {};
       const wa = wu.auth || {};
@@ -6941,6 +7013,16 @@ def dashboard():
         auth_token: cfgVal('cfg_mcp_auth_token'),
         allow_emergency: cfgVal('cfg_mcp_allow_emergency'),
         rate_limit_per_min: cfgVal('cfg_mcp_rate_limit_per_min')
+      });
+      // Web search tool calling. The Object.assign copy keeps the tuning keys that
+      // have no field here (backend, region, endpoints, rate limits, deadlines):
+      // a form that rebuilds the block from its own inputs alone would delete them
+      // the first time anyone pressed Save.
+      cfg.web_tools = Object.assign({}, (_loadedConfig && _loadedConfig.web_tools) || {}, {
+        enabled: cfgVal('cfg_web_tools_enabled'),
+        allow_dms: cfgVal('cfg_web_tools_allow_dms'),
+        allow_channels: cfgVal('cfg_web_tools_allow_channels'),
+        progress_notice: cfgVal('cfg_web_tools_progress_notice')
       });
       // WebUI access control (v0.7.6.0)
       const _wu = (_loadedConfig && _loadedConfig.webui) || {};
@@ -9546,6 +9628,15 @@ def dashboard():
               <div class="cfg-field full"><label>System Prompt</label><textarea id="cfg_system_prompt" rows="3" style="resize:vertical;"></textarea></div>
               <div class="cfg-field"><label>AI Command Prefix</label><input type="text" id="cfg_ai_command" placeholder="e.g. /ai"></div>
               <div class="cfg-toggles"><div class="cfg-field"><div class="cfg-check"><input type="checkbox" id="cfg_reply_in_channels"><label for="cfg_reply_in_channels">Reply in Channels</label></div></div><div class="cfg-field"><div class="cfg-check"><input type="checkbox" id="cfg_reply_in_directs"><label for="cfg_reply_in_directs">Reply in Direct Messages</label></div></div><div class="cfg-field"><div class="cfg-check"><input type="checkbox" id="cfg_ai_respond_on_longfast"><label for="cfg_ai_respond_on_longfast">AI Respond on LongFast</label></div></div><div class="cfg-field"><div class="cfg-check"><input type="checkbox" id="cfg_respond_to_mqtt_messages"><label for="cfg_respond_to_mqtt_messages">Respond to MQTT Messages</label></div></div></div>
+            </div>
+          </div>
+
+          <!-- Web search tool calling -->
+          <div class="cfg-section">
+            <div class="cfg-section-hdr collapsed" onclick="toggleCfgSection(this)"><span class="cfg-arrow">▼</span> 🌐 Web Search</div>
+            <div class="cfg-section-body hidden">
+              <div class="cfg-toggles"><div class="cfg-field"><div class="cfg-check"><input type="checkbox" id="cfg_web_tools_enabled"><label for="cfg_web_tools_enabled">Allow web search</label></div></div><div class="cfg-field"><div class="cfg-check"><input type="checkbox" id="cfg_web_tools_allow_dms"><label for="cfg_web_tools_allow_dms">Answer from the web in direct messages</label></div></div><div class="cfg-field"><div class="cfg-check"><input type="checkbox" id="cfg_web_tools_allow_channels"><label for="cfg_web_tools_allow_channels">Answer from the web in channels</label></div></div><div class="cfg-field"><div class="cfg-check"><input type="checkbox" id="cfg_web_tools_progress_notice"><label for="cfg_web_tools_progress_notice">Say "one moment, looking that up" while searching</label></div></div></div>
+              <div style="grid-column:1/-1; color:#888; font-size:0.85em; line-height:1.45;">Off by default. When it is on, the model can ask for a web search before it answers, and the search runs on its own worker so the radio keeps handling other messages meanwhile. Only the endpoints named in <code>web_tools.endpoints</code> on the raw JSON tab may search, and searches are rate limited per sender. This is search only: the bot does not open web pages. Changes here apply after a restart.</div>
             </div>
           </div>
 

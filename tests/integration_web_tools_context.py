@@ -1097,6 +1097,32 @@ def main():
               f"last={(boot2.stdout.strip().splitlines() or [''])[-1]!r}")
         shutil.rmtree(boot2_dir, ignore_errors=True)
 
+        # A third boot, this time with the config the repository ships. It has to be
+        # silent about the web_tools block: a key the validator does not know prints
+        # "unknown web_tools setting" on every start of every install, which is how a
+        # registered switch and a typo become indistinguishable to the operator. The
+        # radio settings are switched off for the boot so the check is about the
+        # config text rather than about reaching hardware.
+        boot3_dir = tempfile.mkdtemp(prefix="meshapi-boot-stock-")
+        stock_cfg = json.load(open(os.path.join(ROOT, "config.json"), encoding="utf-8"))
+        stock_cfg["meshtastic_enabled"] = False
+        stock_cfg.setdefault("meshcore", {})["enabled"] = False
+        with open(os.path.join(boot3_dir, "config.json"), "w", encoding="utf-8") as fh:
+            json.dump(stock_cfg, fh, indent=2)
+        boot3 = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, %r); m = __import__('mesh-api'); "
+             "print('BOOT3', m.WEB_TOOLS_STATUS)" % ROOT],
+            cwd=boot3_dir, capture_output=True, text=True, timeout=180)
+        boot3_out = boot3.stdout + boot3.stderr
+        check("the shipped config boots with no web_tools complaint at all",
+              boot3.returncode == 0 and "Traceback" not in boot3_out
+              and "unknown web_tools setting" not in boot3_out
+              and "web_tools." not in boot3_out.replace("BOOT3", "")
+              and "BOOT3 disabled" in boot3_out,
+              f"rc={boot3.returncode} warns={[l for l in boot3_out.splitlines() if 'web_tools' in l][:3]}")
+        shutil.rmtree(boot3_dir, ignore_errors=True)
+
         # ---- 12. the worker pool keeps exactly one consumer ----
         # Retire the current worker by handing the pool a new queue: the loop
         # checks the queue it was given, so an obsolete worker exits instead of

@@ -424,12 +424,21 @@ class WebTools:
         network: str | None = None,
         sender_id: str | None = None,
         usage: list[CallUsage] | None = None,
+        on_progress: Callable[[], None] | None = None,
     ) -> str | None:
         """Run one turn. Supply a fresh usage list to receive one record per POST.
 
         payload is the caller's existing non-streaming, no-tools request body.
         When tools are not requested, it is passed to post unchanged. Usage
         records are whole-request telemetry including history, never marginal cost.
+
+        on_progress, if given, is called at most once per turn, immediately before
+        the first search runs, so the sender can be told that work has started: a
+        searched turn costs two model calls plus a search, and from the radio side
+        that much waiting looks exactly like a message that was dropped. It is not
+        called when the answer comes back without searching, and not called again
+        for later rounds. An exception from it is ignored, because a failed
+        courtesy note must not cost the sender their answer.
         """
         config = self.config
         if not (config.enabled and allow_tools and isinstance(network, str) and network
@@ -449,6 +458,9 @@ class WebTools:
         calls_left = config.max_tool_calls
         chars_left = config.max_result_chars
         rounds_left = min(config.max_tool_rounds, _MAX_MODEL_POSTS - 1)
+        # One courtesy note per turn, not per round: a second "still working" line
+        # on the same question is noise on a shared channel.
+        notified = False
 
         def finish(note: str | None) -> str | None:
             # This is terminal: only one text-only POST, and no more searches.
@@ -490,6 +502,21 @@ class WebTools:
             prepared = _validated_calls(calls, spent_ids)
             if not prepared:
                 return _BAD_BATCH
+
+            # A search is now certain to run, so this is the moment to tell the
+            # sender that work has started. Earlier than this (before the model call
+            # above) the notice would also go to questions the model answers from
+            # memory, which is the noise this feature must not add; later than this
+            # and the sender has already waited through the search.
+            if on_progress is not None and not notified:
+                notified = True
+                try:
+                    on_progress()
+                except Exception:
+                    # A courtesy note that fails is not worth losing an answer over,
+                    # and there is nobody to report it to here: the caller's own send
+                    # helper already logs its own failures.
+                    pass
 
             # Validate the entire batch first and stage results locally. Only
             # append when every assistant tool call has a matching tool result.

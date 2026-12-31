@@ -386,14 +386,20 @@ appears when both radios are present.
 ## Web search tool calling
 
 MESH-API can let the AI ask for a **web search** before answering a direct message,
-through the standard tool-calling protocol. This is **off by default** and needs the
-optional search package (`pip install "ddgs>=9.16.0"`), because a search is an
-outbound request from the machine that runs your radios.
+through the standard tool-calling protocol. This is **off by default**, because a
+search is an outbound request from the machine that runs your radios. The search package
+is in `requirements.txt`, so turning the feature on is a switch rather than a build step.
 
 - Only OpenAI-compatible endpoints participate: `grok`, `openrouter`, `groq`,
   `deepseek`, `mistral`, `openai_compatible`, and any named endpoint you list in
   `web_tools.endpoints`. LM Studio, the built-in `openai` route, Ollama, Claude,
   Gemini, extension and Home Assistant routes keep their existing one-shot request.
+- While a search is running the bot replies once to the asking message with
+  `One moment, looking that up.`, so a long answer is not mistaken for a dropped
+  message. Only a turn that actually searches sends it; `progress_notice: false` drops
+  it.
+- Four switches on the settings page (🌐 **Web Search**): the feature, direct messages,
+  channels, and that progress note. The rest is on the raw JSON tab. Restart to apply.
 - Direct messages only unless you set `allow_channels` (a real `true`/`false`, not the
   string `"false"`). Calls with no message context (MCP, Telegram convenience commands,
   the WebUI) never get tools, and never borrow the routing of an earlier message.

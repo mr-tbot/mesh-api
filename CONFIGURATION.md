@@ -182,13 +182,12 @@ See the [CHANGELOG](CHANGELOG.md) entry for **v0.7.0 Beta** for details on each 
 it already knows. It is **off by default**, and nothing in the AI path changes until
 you turn it on.
 
-It needs the optional search package, which is not installed by default:
+The search package is listed in `requirements.txt`, so a container install and a
+`pip install -r requirements.txt` source install both have it already. It costs about
+33 MB installed, almost all of it the `lxml` and `primp` binaries.
 
-```
-pip install "ddgs>=9.16.0"
-```
-
-Then in `config.json`:
+Turn the feature on from the **Web Search** section of the settings page, or in
+`config.json`:
 
 ```json
 "web_tools": {
@@ -197,6 +196,11 @@ Then in `config.json`:
   "endpoints": []
 }
 ```
+
+The settings page carries four switches for this feature: **Allow web search**,
+**Answer from the web in direct messages**, **Answer from the web in channels**, and
+the progress note described below. Everything in the limits table stays on the raw
+JSON tab. Changes on the settings page take effect after a restart.
 
 **What it covers.** Only routes that use the OpenAI-compatible chat/completions API:
 the `grok`, `openrouter`, `groq`, `deepseek`, `mistral` and `openai_compatible`
@@ -218,6 +222,16 @@ router. `allow_dms` (default `true`) is the other side of that switch. Both must
 written as real JSON booleans: `"false"` is not `false`, and a value that is not a
 boolean falls back to the documented default with a warning at startup rather than
 silently widening who can trigger a search.
+
+**While it is searching.** A searched turn costs a model call, a search and a second
+model call, and from the radio side that wait looks exactly like a dropped message. So
+the bot sends one short line, `One moment, looking that up.`, to the message that asked,
+at the moment the first search starts. Once per request, not once per round; never for an
+answer the model gives from memory; never to a caller that has no message to answer. Set
+`progress_notice` to `false` to drop it. The wording is a constant rather than a config
+string: it is radio traffic sharing a 200-byte packet with the AI marker, and making it
+configurable invites a per-install tuning debate nobody asked for. It is deliberately not
+model output, so "working" and "answered" stay distinguishable.
 
 Calls with no message context — the MCP `mesh_ai_query` tool, Telegram convenience
 commands, the WebUI, and any extension that calls the AI helper directly — never get
