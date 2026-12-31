@@ -464,6 +464,13 @@ def main():
                 mine = app._submit_web_job(blocking_job, swap_key, "meshtastic", "!0000001e",
                                            lambda _t: None)
                 running_wrapper = app._web_jobs.get()
+                # This section takes the entry by hand instead of letting a worker
+                # consume it, so the accounting the worker would have done in its
+                # finally block has to be done here. Leaving it outstanding makes the
+                # queue this section ran on report work that will never be finished,
+                # and any later check that asks that queue whether it is empty gets
+                # an answer about this section rather than about itself.
+                app._web_jobs.task_done()
         finally:
             app._start_web_worker_locked = real_launcher3
             park3.set()
@@ -482,6 +489,74 @@ def main():
               and not worker_thread.is_alive(),
               f"first={mine!r} held_is_new_owner={held_now is new_owner} "
               f"displaced={displaced_state is not None}")
+        check("a section that dequeues by hand leaves its queue accounting balanced",
+              app._web_jobs.unfinished_tasks == 0 and app._web_jobs.qsize() == 0,
+              f"unfinished={app._web_jobs.unfinished_tasks} qsize={app._web_jobs.qsize()}")
+
+        # The run decision has to be taken inside the pool lock, and a timing test
+        # cannot prove that: with the guard evaluated before the lock the suite stays
+        # green, and a withdrawn search still costs the user a query. So the lock is
+        # taken by this thread instead. A wrapper that reaches it parks in
+        # lock.acquire(), which makes its position observable rather than guessed, and
+        # the endpoint is handed to a different owner while it sits there. A wrapper
+        # that decided on the way to the lock has already passed its guard and would go
+        # ahead and search; one that decides after acquiring the lock sees the new
+        # owner and never issues the query.
+        waiting_key = "http://127.0.0.1:8"
+        waiting_ran = []
+        drained_again = drain_web_pool()
+        park4 = threading.Event()
+
+        def parked_nonpolling_launcher4(jobs_arg):
+            # Alive so admission accepts the job, and never polling, so this section
+            # is the one that takes the entry off the queue.
+            t = threading.Thread(target=lambda: park4.wait(10), name="web-tools-worker")
+            t.start()
+            return t
+
+        real_launcher4 = app._start_web_worker_locked
+        app._start_web_worker_locked = parked_nonpolling_launcher4
+        app._web_worker = None
+        app._web_endpoint_busy.pop(waiting_key, None)
+        try:
+            with redirect_stdout(io.StringIO()):
+                waiting_first = app._submit_web_job(
+                    lambda: waiting_ran.append("waiting ran"), waiting_key,
+                    "meshtastic", "!0000001f", lambda _t: None)
+            waiting_wrapper = app._web_jobs.get()
+            app._web_jobs.task_done()
+        finally:
+            app._start_web_worker_locked = real_launcher4
+            park4.set()
+
+        waiting_thread = threading.Thread(target=waiting_wrapper, name="waiting-wrapper")
+        other_owner = {"cancel": False, "phase": "queued", "worker": None}
+        waiting_parked = False
+        app._web_pool_lock.acquire()
+        try:
+            waiting_thread.start()
+            # A thread blocked in a lock acquisition has its caller as the innermost
+            # frame, so an innermost frame of "wrapper" says this one has reached the
+            # critical section and cannot have run a search yet.
+            def wrapper_is_parked():
+                ident = waiting_thread.ident
+                if ident is None:
+                    return False
+                frame = sys._current_frames().get(ident)
+                return frame is not None and frame.f_code.co_name == "wrapper"
+            waiting_parked = wait_for(wrapper_is_parked, timeout=3.0)
+            app._web_endpoint_busy[waiting_key] = other_owner
+        finally:
+            app._web_pool_lock.release()
+        waiting_thread.join(10)
+        held_other = app._web_endpoint_busy.get(waiting_key)
+        app._web_endpoint_busy.pop(waiting_key, None)
+        check("a wrapper that lost its endpoint while waiting for the pool lock never runs",
+              drained_again and waiting_first is None and waiting_parked
+              and waiting_ran == [] and held_other is other_owner
+              and not waiting_thread.is_alive(),
+              f"parked={waiting_parked} ran={waiting_ran} "
+              f"held_is_other={held_other is other_owner}")
 
         # A running job whose worker is about to disappear still owns its slot. The
         # reclaim rule is for an entry nobody will ever reach, and the only signal
@@ -505,6 +580,36 @@ def main():
               and kept.get("phase") == "running" and running_ran == [],
               f"second={displaced!r} kept={kept} ran={running_ran}")
         app._web_endpoint_busy.pop(run_key, None)
+
+        # The other side of the same rule. A queued entry whose worker is gone will
+        # never be run by anyone, so the next arrival takes the endpoint instead, and
+        # taking it means withdrawing the old job as well as freeing the slot: the
+        # entry it left on the queue can still be picked up by the replacement worker,
+        # and the cancellation flag is what tells that worker the exchange is over.
+        # The wrapper's ownership check refuses the same job in practice, so this flag
+        # is a second lock on the door rather than the only one, and it is asserted
+        # because a reclaim that freed a slot without withdrawing the job is a
+        # different rule than the one this harness documents.
+        drain_web_pool()
+        app._web_worker = None
+        gone_worker = threading.Thread(target=lambda: None, name="web-tools-worker")
+        gone_worker.start()
+        wait_for(lambda: not gone_worker.is_alive(), timeout=2.0)
+        reclaim_key = "http://127.0.0.1:9"
+        app._web_endpoint_busy.pop(reclaim_key, None)
+        abandoned = {"cancel": False, "phase": "queued", "worker": gone_worker}
+        app._web_endpoint_busy[reclaim_key] = abandoned
+        with redirect_stdout(io.StringIO()):
+            reclaimed = app._submit_web_job(lambda: None, reclaim_key, "meshtastic",
+                                            "!00000020", lambda _t: None)
+        now_held = app._web_endpoint_busy.get(reclaim_key) or {}
+        check("a reclaim that frees a slot also withdraws the job that held it",
+              reclaimed is None and abandoned["cancel"] is True
+              and now_held is not abandoned and now_held.get("phase") == "queued",
+              f"first={reclaimed!r} cancelled={abandoned['cancel']} "
+              f"new_owner={now_held is not abandoned}")
+        app._web_endpoint_busy.pop(reclaim_key, None)
+        drain_web_pool()
 
         # A worker that is alive but retiring must not be counted as the consumer of
         # the new queue. It exits on its next poll, so a job accepted against it
