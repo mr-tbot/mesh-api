@@ -25,6 +25,12 @@ services:
       - ./mesh-api/logs/messages_archive.json:/app/messages_archive.json
       - ./mesh-api/logs/script.log:/app/script.log
 
+      # Conversation memory store (memory.enabled). A directory rather than a
+      # single file, because the store is replaced atomically: bind-mounting one
+      # file would break the replace. Only needed when memory is enabled, and
+      # the directory must exist on the host before starting the container.
+      - ./mesh-api/data:/app/data
+
       # Mount extensions directory (enables custom extensions & config editing).
       # On startup the container updates the built-in extension code in this
       # folder to match the image (your config.json files and custom extensions

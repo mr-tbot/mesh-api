@@ -169,6 +169,7 @@ these top-level blocks (all configurable from the **⚙️ Config** editor and t
   - **BLE keys:** `ble_address` (blank = scan for a `MeshCore-*` device) and `ble_pin` (the 6-digit pairing passkey, if your node requires one). On Linux, MESH-API auto-registers a BlueZ pairing agent (via `bt-agent` from the `bluez-tools` package) that supplies `ble_pin` during pairing — install `bluez-tools` (`sudo apt install bluez-tools`) for automatic BLE pairing, and make sure the Bluetooth adapter is powered/unblocked. If the link keeps dropping right after connecting, it's usually **weak signal** — the connection banner shows the node's RSSI. Both keys are editable in the **⚙️ Config** editor and the **Setup Wizard**.
 - `webui` — dashboard and API access control: `host` (bind address), `auth` (optional login, API token, `protect_api`, `exempt_paths`), `redact_secrets`. See **WebUI access control** below.
 - `mcp` — the [MCP server](README.md#mcp-server-model-context-protocol) (disabled by default, bearer-token auth).
+- `memory` — optional per-sender conversation memory for generic AI providers (off by default). See **Conversation memory** below.
 - `firmware` — firmware/software update-checker settings.
 
 See the [CHANGELOG](CHANGELOG.md) entry for **v0.7.0 Beta** for details on each block.
@@ -296,6 +297,76 @@ MESH-API over HTTP (a script that posts to `/send`, a monitor that reads `/messa
   mapping instead, e.g. `"127.0.0.1:5000:5000"` in `docker-compose.yml`. A health check that
   requests `/dashboard` with `curl -f` fails once the login is on (it gets a 401); drop the `-f`
   or pass the credentials.
+
+### Conversation memory
+
+By default every AI call is one-shot: the request holds your system instruction and the
+message that just arrived, so a follow-up question loses the context of the one it follows.
+The optional `memory` block changes that for **direct messages**, keeping each sender's
+recent exchanges and replaying them into the next request. It is **off by default** and
+needs a restart.
+
+```jsonc
+"memory": {
+  "enabled": false,
+  "retention_days": 7,
+  "max_context_tokens": 1200,
+  "max_turns_per_sender": 20,
+  "max_conversations": 50,
+  "include_channels": false,
+  "store_path": "data/conversation_memory.json"
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `enabled` | Master switch. `false` keeps the existing one-shot behaviour exactly. |
+| `retention_days` | Conversations idle longer than this are dropped, on a UTC rolling window, at startup and during idle sweeps. |
+| `max_context_tokens` | Budget for the **outgoing request**: system prompt + retained turns + the message being sent + `output_reserve_tokens`. Oldest turns are dropped first. This is not a cap on the size of the store. |
+| `max_turns_per_sender` | Hard cap on exchanges kept per conversation, so many short turns cannot accumulate either. |
+| `max_conversations` | How many senders are tracked at all; the least recently seen are evicted. This is what bounds the store on a public install. |
+| `include_channels` | Also remember channel conversations, keyed per network and channel. Direct messages are remembered regardless. |
+| `store_path` | Where the store is written. Must be inside a directory that survives a container rebuild. |
+
+**Scope.** A conversation is keyed by network, sender and scope, never by sender alone.
+Meshtastic direct messages use the node id (`!` plus eight hex digits); MeshCore direct
+messages use the key-prefix id. Ids derived from a display name, plus `Unknown`, the MCP
+pseudo-sender and Telegram usernames, are not accepted, so those calls stay one-shot. A
+private direct message is never replayed into a channel reply, even with
+`include_channels: true`. Anything that calls the AI without message context (an extension,
+the MCP `mesh_ai_query` tool, a named endpoint used from a channel agent) gets no memory.
+
+**Providers covered.** Only providers whose request is assembled by the shared
+OpenAI-compatible builder: `openai_compatible`, `openai`, `openrouter`, `groq`, `deepseek`,
+`mistral`, `grok`, and named endpoints of type `openai_compatible`. `home_assistant` is
+excluded on purpose, because that integration already keeps per-sender continuity through
+Home Assistant's own `conversation_id` (GitHub [#61](https://github.com/mr-tbot/mesh-api/issues/61),
+[#67](https://github.com/mr-tbot/mesh-api/pull/67)) and storing it twice risks mixing
+people's context. If `memory.enabled` is on and your provider is not covered, startup and the
+log say so once rather than doing nothing quietly.
+
+**Token counting.** Retention uses a conservative character estimate, because a request must
+be budgeted before it is sent. When the provider returns `usage`, it is recorded per
+conversation as telemetry and used to keep an eye on what the feature is actually costing.
+That reported total is **not** the retention budget: on a history-bearing request it includes
+the context being replayed and any hidden reasoning, so it overstates the cost of the
+exchange being stored.
+
+**Docker.** The documented `docker-compose.yml` bind-mounts individual files, not `/app`, so
+a store written anywhere else in the image is lost when the container is rebuilt or upgraded.
+The compose file ships `./mesh-api/data:/app/data`; create that directory on the host first.
+Startup prints a warning when the store sits on the container filesystem.
+
+**Privacy.** Retained text is replayed into every later request, which means it is sent
+again to whichever model you configured, including a hosted provider. On a community install
+that is worth saying out loud in your channel rules. Turn and byte caps keep the store
+bounded, and retained conversations are kept out of `messages_archive.json`, the diagnostic
+log dump and the backup archive. Mesh users can clear their own history with `/forget`; the
+reply says so, and it is honest about the limits: radio logs, the message archive, Home
+Assistant's own conversation state and anything your model provider kept are separate and are
+not erased. Turning `enabled` off stops memory from being used; it does not delete the file.
+
+No WebUI fields yet: edit the block under **⚙️ Config** as JSON.
 
 - **Testing:**
   - You can test SMS sending with your suffixed `/sms-XY` command or trigger an emergency alert to confirm that Twilio and email integrations are functioning.

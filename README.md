@@ -98,6 +98,8 @@ The Meshtastic logo trademark is the trademark of Meshtastic LLC.
   - See the [Extensions Reference](#extensions-reference) section below for full details on all built-in extensions, or [Developing Custom Extensions](#developing-custom-extensions) to build your own.
 - **Multiple AI Providers**  
   - Support for **Local** models (LM Studio, Ollama), **OpenAI**, **Claude**, **Gemini**, **Grok**, **OpenRouter**, **Groq**, **DeepSeek**, **Mistral**, **Hermes** (Nous Research), generic OpenAI-compatible endpoints, and **Home Assistant** integration.
+- **Optional Conversation Memory** *(opt-in, off by default)*
+  - With `memory.enabled`, the bot keeps each sender's recent **direct-message** exchanges and replays them into the next request, so follow-up questions keep their context. Bounded by a per-request token budget, a retention window in days, per-conversation turn and byte caps, and a cap on tracked senders. Channel memory is separate and off by default, so a private DM is never replayed in public. Home Assistant keeps its own per-sender continuity and is excluded. Mesh users clear their own history with `/forget`. See [Conversation memory](CONFIGURATION.md#conversation-memory).
 - **Home Assistant Integration**  
   - Seamlessly forward messages from a designated channel to Home Assistant’s conversation API. Optionally secure the integration using a PIN.
 - **NASA Space Weather Monitoring**  

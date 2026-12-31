@@ -187,6 +187,14 @@ try:
 except ImportError:
     MESH_INTERFACE_AVAILABLE = False
 
+try:
+    from conversation_memory import ConversationMemory, principal_key
+    CONVERSATION_MEMORY_AVAILABLE = True
+except ImportError:  # shipped as a root module; a missing file must not stop the bot
+    ConversationMemory = None
+    principal_key = None
+    CONVERSATION_MEMORY_AVAILABLE = False
+
 log = logging.getLogger('werkzeug')
 log.disabled = True
 
@@ -654,6 +662,163 @@ if WEBUI_AUTH_ENABLED and not WEBUI_AUTH_PASSWORD:
           f"(could not save it: {e}). Username: {WEBUI_AUTH_USERNAME}  Password: {WEBUI_AUTH_PASSWORD}")
 
 
+# -----------------------------
+# Conversation memory (generic model providers)
+# -----------------------------
+# Opt-in per-sender conversation history. Stateless behaviour (what the code does
+# today) stays the default: "memory.enabled": false means no store, no new
+# requests, no new files. See conversation_memory.py for the bounds and why a
+# bare sender id is not accepted as a memory key.
+MEMORY_CONFIG = config.get("memory", {}) or {}
+if not isinstance(MEMORY_CONFIG, dict):
+    MEMORY_CONFIG = {}
+
+
+def _setup_conversation_memory():
+    """Build the memory store once, from the ``memory`` config block.
+
+    Deliberately a function called after the module-level declarations, not
+    module-level code: the ``conversation_memory`` global is declared further
+    down alongside the other managers, and inline setup here would be silently
+    overwritten by that declaration.
+    """
+    global conversation_memory
+    if MEMORY_CONFIG.get("enabled") and not CONVERSATION_MEMORY_AVAILABLE:
+        print("⚠️ memory.enabled is true but conversation_memory.py is missing; "
+              "AI calls stay one-shot.")
+        return
+    if not CONVERSATION_MEMORY_AVAILABLE or not MEMORY_CONFIG.get("enabled"):
+        conversation_memory = None
+        return
+    conversation_memory = ConversationMemory(MEMORY_CONFIG, log=info_print)
+    stats = conversation_memory.stats()
+    print(f"💬 Conversation memory on: {stats['conversations']} conversation(s), "
+          f"{stats['turns']} turn(s), keeps the last {stats['retention_days']} day(s) "
+          f"(store: {stats['store_path']}).")
+    _memory_durability_check()
+
+
+def _memory_durability_check():
+    """Warn when the memory store would not survive a container rebuild.
+
+    The documented compose file bind-mounts individual files, not /app, so a
+    store written anywhere inside the image disappears on `docker pull` + up.
+    Comparing the device of the store directory with the device of /app tells us
+    whether it sits on a different mount, which is exactly what a bind mount
+    looks like from inside the container.
+    """
+    if not conversation_memory:
+        return
+    try:
+        store_dir = os.path.dirname(conversation_memory.store_path) or "."
+        if not os.path.exists("/.dockerenv"):
+            return
+        if os.stat(store_dir).st_dev == os.stat("/app").st_dev:
+            print("⚠️ conversation memory: the store directory is inside the container "
+                  "filesystem, so it will be lost when the container is rebuilt or "
+                  "upgraded. Mount a host directory for it "
+                  "(docker-compose.yml: ./mesh-api/data:/app/data).")
+    except OSError:
+        pass
+
+# Providers whose request is built by the shared OpenAI-compatible helper, which
+# is the only place that assembles a messages array in this file. Every other
+# provider builds its own prompt shape and keeps behaving one-shot until a later
+# change covers it; that is called out in the log rather than left silent.
+_MEMORY_SUPPORTED_PROVIDERS = {
+    "openai_compatible", "openai", "openrouter", "groq", "deepseek", "mistral", "grok",
+}
+
+
+def _current_memory_key(explicit=None):
+    """Memory key for the request being handled, or None for 'stay stateless'."""
+    if explicit:
+        return explicit
+    if not conversation_memory or not getattr(conversation_memory, "enabled", False):
+        return None
+    if principal_key is None:
+        return None
+    ctx = getattr(_request_ctx, "routing", None)
+    if not ctx:
+        return None
+    try:
+        return principal_key(ctx["network"], ctx["sender_id"], ctx["is_direct"],
+                             ctx.get("channel_idx"), conversation_memory.cfg)
+    except Exception as e:
+        print(f"⚠️ conversation memory key failed: {e}")
+        return None
+
+
+def _memory_supports(provider_name, endpoint_name=None):
+    """Whether this route can carry history, with a one-time notice when it cannot."""
+    if endpoint_name:
+        ep = AI_ENDPOINTS.get(endpoint_name) if isinstance(AI_ENDPOINTS, dict) else None
+        ep_type = str((ep or {}).get("type") or "openai_compatible").lower()
+        ok = ep_type in ("openai", "openai_compatible", "hermes")
+        if not ok:
+            _memory_unsupported_notice(f"endpoint:{endpoint_name} (type {ep_type})")
+        return ok
+    prov = (provider_name or AI_PROVIDER or "").lower()
+    if prov in _MEMORY_SUPPORTED_PROVIDERS:
+        return True
+    if prov == "home_assistant":
+        # Home Assistant already keeps continuity per sender through its own
+        # conversation_id (#61, #67). Layering core memory on top would store
+        # the same exchange twice and could mix two users' context.
+        return False
+    _memory_unsupported_notice(prov or "unset provider")
+    return False
+
+
+_memory_noticed = set()
+
+
+def _memory_unsupported_notice(what):
+    if what in _memory_noticed:
+        return
+    _memory_noticed.add(what)
+    print(f"ℹ️ memory.enabled is on but provider '{what}' is not served by the shared "
+          f"OpenAI-compatible request builder, so its calls stay one-shot. Use "
+          f"ai_provider 'openai_compatible' (or an openai_compatible named endpoint) "
+          f"to get conversation memory.")
+
+
+def _memory_history(mem_key, prompt, endpoint_name=None):
+    """Retained turns for this request, already inside the request budget."""
+    if not mem_key or not conversation_memory or not conversation_memory.enabled:
+        return []
+    try:
+        return conversation_memory.messages_for(mem_key, prompt, SYSTEM_PROMPT)
+    except Exception as e:
+        print(f"⚠️ conversation memory read failed: {e}")
+        return []
+
+
+def _memory_note(mem_key, provider_label):
+    """Sink handed to the request builder so reported usage is kept as telemetry."""
+    if not mem_key or not conversation_memory:
+        return None
+
+    def _note(usage):
+        try:
+            conversation_memory.record_usage(mem_key, usage)
+        except Exception as e:
+            print(f"⚠️ conversation memory usage failed: {e}")
+
+    return _note
+
+
+def _memory_record(mem_key, prompt, answer):
+    if not mem_key or not conversation_memory or not answer:
+        return
+    if answer.startswith("🤖 [No response"):
+        return
+    try:
+        conversation_memory.record_turn(mem_key, prompt, answer)
+    except Exception as e:
+        print(f"⚠️ conversation memory write failed: {e}")
+
+
 def _webui_password_ok(given: str) -> bool:
   """Check a password against the configured one (plain text or a Werkzeug hash)."""
   stored = WEBUI_AUTH_PASSWORD
@@ -821,6 +986,17 @@ meshcore_manager = None
 mcp_server = None
 # v0.7.0: firmware update manager (set up in main()).
 firmware_updater = None
+# Conversation memory for generic model providers (built just below from the
+# `memory` config block; see _setup_conversation_memory).
+conversation_memory = None
+_setup_conversation_memory()
+# Per-request routing context (network / sender / channel) for the thread that is
+# handling an inbound message. Set at the top of parse_incoming_text, which is
+# where every AI entry point (plain chat, slash AI command, custom ai_prompt) is
+# below the reply gates, so it covers them without changing any call signature.
+# Thread-local on purpose: MeshCore starts one worker thread per inbound message
+# while Meshtastic routes inline on its pubsub callback thread.
+_request_ctx = threading.local()
 # Staged-startup guard: when both radios share a USB bus we start MeshCore only
 # after Meshtastic has connected, to avoid handshake-breaking bus contention.
 _meshcore_started = threading.Event()
@@ -1500,8 +1676,21 @@ def send_to_gemini(user_message):
 # -----------------------------
 # Generic OpenAI-Compatible Helper
 # -----------------------------
-def _send_to_openai_compatible(user_message, provider_name, api_key, base_url, model, timeout):
-    """Shared helper for any provider with an OpenAI-compatible chat/completions API."""
+def _send_to_openai_compatible(user_message, provider_name, api_key, base_url, model, timeout,
+                               history=None, usage_note=None):
+    """Shared helper for any provider with an OpenAI-compatible chat/completions API.
+
+    ``history`` is an optional list of ``{"role","content"}`` turns retained by
+    conversation memory. It is inserted between the system instruction and the
+    message that just arrived, oldest first, and is already inside the request
+    budget the memory module computed. When it is empty the payload is exactly
+    what this helper has always sent, so every existing caller is unchanged.
+
+    ``usage_note`` is an optional callback that receives the provider's reported
+    ``usage`` object. It is telemetry only: on a history-bearing request the
+    reported total includes the replayed context, so it must never be used as
+    the retention budget (see conversation_memory.py).
+    """
     dprint(f"send_to_{provider_name}: user_message='{user_message}'")
     info_print(f"[Info] Routing user message to {provider_name}...")
     if not api_key:
@@ -1512,12 +1701,17 @@ def _send_to_openai_compatible(user_message, provider_name, api_key, base_url, m
         "Content-Type": "application/json",
         "Authorization": f"Bearer {api_key}",
     }
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if history:
+        messages.extend(
+            {"role": entry["role"], "content": entry["content"]}
+            for entry in history
+            if entry.get("role") in ("user", "assistant") and entry.get("content")
+        )
+    messages.append({"role": "user", "content": user_message})
     payload = {
         "model": model,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_message},
-        ],
+        "messages": messages,
         "max_tokens": MAX_RESPONSE_LENGTH,
     }
     try:
@@ -1525,6 +1719,14 @@ def _send_to_openai_compatible(user_message, provider_name, api_key, base_url, m
         if r.status_code == 200:
             jr = r.json()
             dprint(f"{provider_name} raw => {jr}")
+            if usage_note:
+                try:
+                    usage = jr.get("usage")
+                    if isinstance(usage, dict):
+                        usage["source"] = "provider"
+                        usage_note(usage)
+                except Exception as e:
+                    print(f"⚠️ {provider_name} usage capture failed: {e}")
             content = (
                 jr.get("choices", [{}])[0]
                   .get("message", {})
@@ -1539,38 +1741,44 @@ def _send_to_openai_compatible(user_message, provider_name, api_key, base_url, m
         print(f"⚠️ {provider_name} request failed: {e}")
         return None
 
-def send_to_grok(user_message):
+def send_to_grok(user_message, history=None, usage_note=None):
     return _send_to_openai_compatible(
         user_message, "Grok", GROK_API_KEY,
-        "https://api.x.ai/v1/chat/completions", GROK_MODEL, GROK_TIMEOUT)
+        "https://api.x.ai/v1/chat/completions", GROK_MODEL, GROK_TIMEOUT,
+        history=history, usage_note=usage_note)
 
-def send_to_openrouter(user_message):
+def send_to_openrouter(user_message, history=None, usage_note=None):
     return _send_to_openai_compatible(
         user_message, "OpenRouter", OPENROUTER_API_KEY,
-        "https://openrouter.ai/api/v1/chat/completions", OPENROUTER_MODEL, OPENROUTER_TIMEOUT)
+        "https://openrouter.ai/api/v1/chat/completions", OPENROUTER_MODEL, OPENROUTER_TIMEOUT,
+        history=history, usage_note=usage_note)
 
-def send_to_groq(user_message):
+def send_to_groq(user_message, history=None, usage_note=None):
     return _send_to_openai_compatible(
         user_message, "Groq", GROQ_API_KEY,
-        "https://api.groq.com/openai/v1/chat/completions", GROQ_MODEL, GROQ_TIMEOUT)
+        "https://api.groq.com/openai/v1/chat/completions", GROQ_MODEL, GROQ_TIMEOUT,
+        history=history, usage_note=usage_note)
 
-def send_to_deepseek(user_message):
+def send_to_deepseek(user_message, history=None, usage_note=None):
     return _send_to_openai_compatible(
         user_message, "DeepSeek", DEEPSEEK_API_KEY,
-        "https://api.deepseek.com/v1/chat/completions", DEEPSEEK_MODEL, DEEPSEEK_TIMEOUT)
+        "https://api.deepseek.com/v1/chat/completions", DEEPSEEK_MODEL, DEEPSEEK_TIMEOUT,
+        history=history, usage_note=usage_note)
 
-def send_to_mistral(user_message):
+def send_to_mistral(user_message, history=None, usage_note=None):
     return _send_to_openai_compatible(
         user_message, "Mistral", MISTRAL_API_KEY,
-        "https://api.mistral.ai/v1/chat/completions", MISTRAL_MODEL, MISTRAL_TIMEOUT)
+        "https://api.mistral.ai/v1/chat/completions", MISTRAL_MODEL, MISTRAL_TIMEOUT,
+        history=history, usage_note=usage_note)
 
-def send_to_openai_compatible(user_message):
+def send_to_openai_compatible(user_message, history=None, usage_note=None):
     if not OPENAI_COMPAT_URL:
         print("⚠️ No openai_compatible_url configured.")
         return None
     return _send_to_openai_compatible(
         user_message, "OpenAI-Compatible", OPENAI_COMPAT_API_KEY,
-        OPENAI_COMPAT_URL, OPENAI_COMPAT_MODEL, OPENAI_COMPAT_TIMEOUT)
+        OPENAI_COMPAT_URL, OPENAI_COMPAT_MODEL, OPENAI_COMPAT_TIMEOUT,
+        history=history, usage_note=usage_note)
 
 def send_to_home_assistant(user_message):
     dprint(f"send_to_home_assistant: user_message='{user_message}'")
@@ -1603,7 +1811,7 @@ def send_to_home_assistant(user_message):
         print(f"⚠️ HA request failed: {e}")
         return None
 
-def send_to_named_endpoint(name, prompt):
+def send_to_named_endpoint(name, prompt, history=None, usage_note=None):
     """Route a prompt to a user-defined named AI endpoint (see AI_ENDPOINTS).
 
     Named endpoints all speak the OpenAI-compatible chat/completions API, so a
@@ -1621,7 +1829,8 @@ def send_to_named_endpoint(name, prompt):
     api_key = ep.get("api_key", "")
     model = ep.get("model", "")
     timeout = int(ep.get("timeout", 60) or 60)
-    return _send_to_openai_compatible(prompt, f"endpoint:{name}", api_key, url, model, timeout)
+    return _send_to_openai_compatible(prompt, f"endpoint:{name}", api_key, url, model, timeout,
+                                      history=history, usage_note=usage_note)
 
 
 def _endpoint_models_url(ep):
@@ -1726,14 +1935,30 @@ def _ext_ai_response(ext, prompt, sender_id=None):
     return fn(prompt)
 
 
-def get_ai_response(prompt, provider=None, endpoint=None, sender_id=None):
+def get_ai_response(prompt, provider=None, endpoint=None, sender_id=None, memory_key=None):
     """Get an AI response. ``provider`` overrides the global AI_PROVIDER so a
     channel agent can pin a specific provider (e.g. hermes) per channel.
     ``endpoint`` routes to a user-defined named AI endpoint instead (v0.7.3.1).
     ``sender_id`` (the asking mesh node, when known) lets a stateful provider
-    such as Home Assistant keep one conversation per sender (#61)."""
+    such as Home Assistant keep one conversation per sender (#61).
+
+    When ``memory.enabled`` is on, the conversation-memory module retains recent
+    turns for this sender and replays them into the request, so a follow-up
+    question no longer loses the context of the one it follows. The scope is
+    derived from the message being handled (network, sender, direct or channel),
+    not from a bare sender id; see conversation_memory.py. ``memory_key`` lets a
+    caller pass an explicit scope. Home Assistant keeps its own continuity and is
+    skipped so the same exchange is never stored twice."""
+    mem_key = _current_memory_key(memory_key)
+    supports_memory = bool(mem_key) and _memory_supports(provider, endpoint)
+    history = _memory_history(mem_key, prompt, endpoint) if supports_memory else []
+    note = _memory_note(mem_key, provider or endpoint) if supports_memory else None
+    answer = None
     if endpoint:
-        return send_to_named_endpoint(endpoint, prompt)
+        answer = send_to_named_endpoint(endpoint, prompt, history=history, usage_note=note)
+        if supports_memory:
+            _memory_record(mem_key, prompt, answer)
+        return answer
     prov = (provider or AI_PROVIDER or "").lower()
     if prov == "lmstudio":
         return send_to_lmstudio(prompt)
@@ -1746,17 +1971,17 @@ def get_ai_response(prompt, provider=None, endpoint=None, sender_id=None):
     elif prov == "gemini":
         return send_to_gemini(prompt)
     elif prov == "grok":
-        return send_to_grok(prompt)
+        answer = send_to_grok(prompt, history=history, usage_note=note)
     elif prov == "openrouter":
-        return send_to_openrouter(prompt)
+        answer = send_to_openrouter(prompt, history=history, usage_note=note)
     elif prov == "groq":
-        return send_to_groq(prompt)
+        answer = send_to_groq(prompt, history=history, usage_note=note)
     elif prov == "deepseek":
-        return send_to_deepseek(prompt)
+        answer = send_to_deepseek(prompt, history=history, usage_note=note)
     elif prov == "mistral":
-        return send_to_mistral(prompt)
+        answer = send_to_mistral(prompt, history=history, usage_note=note)
     elif prov == "openai_compatible":
-        return send_to_openai_compatible(prompt)
+        answer = send_to_openai_compatible(prompt, history=history, usage_note=note)
     elif prov == "home_assistant":
         # Delegate to the Home Assistant extension if loaded, else fall back to built-in
         if extension_loader:
@@ -1773,6 +1998,9 @@ def get_ai_response(prompt, provider=None, endpoint=None, sender_id=None):
                 return _ext_ai_response(ext, prompt, sender_id)
         print(f"⚠️ Unknown AI provider: {prov}")
         return None
+    if supports_memory:
+        _memory_record(mem_key, prompt, answer)
+    return answer
 
 def send_discord_message(content):
     if not (ENABLE_DISCORD and DISCORD_WEBHOOK_URL):
@@ -2014,6 +2242,18 @@ def handle_command(cmd, full_text, sender_id):
   # --- Built-in commands ---
   if cmd == ABOUT_COMMAND:
     return "MESH-API Off Grid Chat Bot - By: MR-TBOT.com"
+  elif cmd == "/forget":
+    # Conversation memory is opt-in; so is clearing it from the radio. This only
+    # touches the memory store. Radio logs, the message archive, Home Assistant
+    # conversation state and anything the model provider kept are separate, and
+    # the reply says so rather than implying a total erasure.
+    if not conversation_memory or not getattr(conversation_memory, "enabled", False):
+      return "Conversation memory is off, so there is nothing stored to forget."
+    removed = conversation_memory.forget_sender(sender_id)
+    if removed:
+      return (f"🧹 Cleared {removed} stored conversation(s) for you. Radio logs and the "
+              f"message archive are not affected.")
+    return "Nothing stored for you to clear."
   elif cmd in AI_COMMANDS:
     user_prompt = full_text[len(cmd):].strip()
     if AI_PROVIDER == "home_assistant" and HOME_ASSISTANT_ENABLE_PIN:
@@ -2110,6 +2350,8 @@ def get_available_commands_list():
   desc["/911"] = "Alias for /emergency"
   desc["/ping"] = "Health check (returns 'pong')"
   desc["/test"] = "Test greeting"
+  if conversation_memory and getattr(conversation_memory, "enabled", False):
+    desc["/forget"] = "Clear the AI's stored conversation history for you"
   # AI
   for c in AI_COMMANDS:
     desc[c] = "Ask the AI (requires your unique dashed suffix)"
@@ -2162,6 +2404,23 @@ def parse_incoming_text(text, sender_id, is_direct, channel_idx, network="meshta
   text = text.strip()
   if not text:
     return None
+  # Record what conversation this message belongs to for the whole handling of
+  # this message, on this thread only. Set here (before slash commands route) so
+  # every AI entry point below — plain chat, the AI command, and a custom
+  # ai_prompt command — resolves the same scope, and so that nothing which calls
+  # get_ai_response() without message context (Telegram, the MCP tool, an
+  # extension) silently inherits somebody else's conversation: no context here
+  # means no memory.
+  if conversation_memory and conversation_memory.enabled:
+    try:
+      _request_ctx.routing = {
+        "network": network or "",
+        "sender_id": sender_id,
+        "is_direct": is_direct,
+        "channel_idx": channel_idx,
+      }
+    except Exception:
+      _request_ctx.routing = None
   # Ignore messages that look like they came from an AI node
   if text.startswith(AI_PREFIX_TAG):
     AI_NODE_IDS.add(sender_id)
@@ -9878,12 +10137,21 @@ def main():
 def connection_monitor(initial_delay=30):
     global connection_status
     time.sleep(initial_delay)
+    last_memory_prune = time.monotonic()
     while True:
         # Only drive Meshtastic reconnects; in MeshCore-only mode the MeshCore
         # manager handles its own reconnection.
         if MESHTASTIC_ENABLED and connection_status == "Disconnected":
             print("⚠️ Connection lost! Triggering reconnect...")
             reset_event.set()
+        # Idle sweep for conversation memory, so retention is enforced even on a
+        # quiet install that receives no messages.
+        if conversation_memory and time.monotonic() - last_memory_prune > 3600:
+            last_memory_prune = time.monotonic()
+            try:
+                conversation_memory.prune()
+            except Exception as e:
+                print(f"⚠️ conversation memory prune failed: {e}")
         time.sleep(5)
 
 # Start the watchdog thread after 20 seconds to give node a chance to connect

@@ -79,6 +79,17 @@
   },
 
   "_comment_firmware_v070": "v0.7.0: firmware & software update manager. Detects the connected Meshtastic/MeshCore device, checks GitHub for newer Meshtastic firmware, MeshCore firmware, and MESH-API itself, and shows a WebUI notification. allow_flashing (default false) gates actual flashing; auto_update (default false) flashes ESP32 Meshtastic devices unattended when an update is found. nRF52/UF2 + MeshCore fall back to guided web-flasher instructions.",
+  "_comment_memory": "Conversation memory for generic AI model providers. Off by default: with enabled false the bot stays one-message-per-request exactly as before. When on, the last retention_days days of each direct message are replayed into the next request from the same sender, so follow-up questions keep their context. max_context_tokens bounds the OUTGOING request (system prompt + retained turns + the new message + an output reserve), not the size of the store; provider-reported usage is recorded separately as telemetry. Turn and byte caps plus max_conversations keep the store bounded on a public install. include_channels also remembers channel conversations, keyed per channel, so a private direct message is never replayed into a channel reply; direct messages are remembered either way. Only providers served by the shared OpenAI-compatible request builder are covered (openai_compatible, openai, openrouter, groq, deepseek, mistral, grok, and openai_compatible named endpoints); Home Assistant is skipped because it already keeps its own per-sender conversation state. Retained text is sent to whichever model you configured. /forget clears a sender's stored turns; radio logs and the message archive are separate. store_path must live in a directory that survives a container rebuild (docker-compose.yml mounts ./mesh-api/data). Restart to apply.",
+  "memory": {
+    "enabled": false,
+    "retention_days": 7,
+    "max_context_tokens": 1200,
+    "max_turns_per_sender": 20,
+    "max_conversations": 50,
+    "include_channels": false,
+    "store_path": "data/conversation_memory.json"
+  },
+
   "firmware": {
     "auto_check": true,
     "check_interval_sec": 86400,
