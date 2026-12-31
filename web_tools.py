@@ -503,8 +503,10 @@ class WebTools:
             if not prepared:
                 return _BAD_BATCH
 
-            # A search is now certain to run, so this is the moment to tell the
-            # sender that work has started. Earlier than this (before the model call
+            # The batch validated and a call is about to be attempted, so this
+            # is the moment to tell the sender that work has started; it is still
+            # best-effort, because the deadline check below can cancel the turn
+            # before any query is issued. Earlier than this (before the model call
             # above) the notice would also go to questions the model answers from
             # memory, which is the noise this feature must not add; later than this
             # and the sender has already waited through the search.
