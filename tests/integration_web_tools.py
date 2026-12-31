@@ -23,6 +23,8 @@ PORT = 8098
 
 sent = []          # replies the app tried to put on the radio
 bodies = []        # request bodies the app POSTed to the model
+paths = []         # every URL path the endpoint saw, in order
+redirect_mode = {"on": False}   # when set, the tool round answers 302
 
 
 class ScriptedAI(BaseHTTPRequestHandler):
@@ -32,6 +34,17 @@ class ScriptedAI(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length).decode("utf-8"))
         bodies.append(body)
+        paths.append(self.path)
+        if redirect_mode["on"] and _tool_result_seen(body):
+            # The redirect case: the round that carries the tool result is
+            # answered with a 302 instead of a completion. Whether the client
+            # re-issues the request is the thing being checked, so the target
+            # is served too, with an answer text no honest path can produce.
+            self.send_response(302)
+            self.send_header("Location", "/moved")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         turn = len(bodies)
         if turn == 1 or (turn > 1 and not _tool_result_seen(body)):
             message = {
@@ -53,6 +66,19 @@ class ScriptedAI(BaseHTTPRequestHandler):
             "usage": {"prompt_tokens": 90 * turn, "completion_tokens": 12,
                       "total_tokens": 90 * turn + 12},
         }
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):  # noqa: N802
+        """The redirect target. Reached only if the client followed the 302."""
+        paths.append(self.path)
+        payload = {"choices": [{"message": {
+            "role": "assistant", "content": "REDIRECT-TARGET-ANSWER"},
+            "finish_reason": "stop"}], "usage": {}}
         raw = json.dumps(payload).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -103,6 +129,23 @@ def wait_for_replies(app, count, timeout=10.0):
     return len(sent) >= count
 
 
+def wait_for(pred, timeout=8.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return pred()
+
+
+def wait_for_idle(app, timeout=10.0):
+    """Wait until no endpoint slot is held, so a previous section's worker is done."""
+    deadline = time.monotonic() + timeout
+    while app._web_endpoint_busy and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not app._web_endpoint_busy
+
+
 def main():
     # A throwaway working directory, so a rerun can never inherit the previous
     # run's config, log or archive, and nothing is written inside the checkout.
@@ -133,6 +176,7 @@ def main():
     def reset():
         del bodies[:]
         del sent[:]
+        del paths[:]
 
     # 0. A stock install must not have this turned on.
     stock = json.load(open(os.path.join(ROOT, "config.json"), encoding="utf-8"))
@@ -256,6 +300,37 @@ def main():
           first is app.WEB_TOOLS_ASYNC and "already running" in (second or ""),
           repr(second))
     release.set()
+
+    # 7. The tool round does not follow a redirect. A redirect can move the request
+    #    to another host, and what survives the move is the client's choice: for
+    #    requests 2.34.2 a same-origin 301/302/303 re-sends as GET with the
+    #    Authorization header kept and the body dropped, a same-origin 307/308 keeps
+    #    both, and once the host or port changes the header is dropped while a
+    #    307/308 still re-sends the body. The plain sender does follow redirects, and
+    #    that is pinned in tests/integration_ai_error_contract.py; the difference
+    #    here is deliberate, because a search round is already carrying text from
+    #    outside pages and the completion it parses should come from the endpoint the
+    #    operator configured or nowhere. A fresh sender id is used because the rate
+    #    limiter has already spent this conversation's budget.
+    # The waits are on the scenario, not on the radio: a previous section leaves a
+    # worker finishing a slow search, and that worker's reply would satisfy a wait on
+    # sent messages immediately, which reads the endpoint while the second model POST
+    # is still in flight. So wait for the pool to be idle, then for the endpoint to
+    # have seen both rounds.
+    idle = wait_for_idle(app, timeout=10.0)
+    reset()
+    redirect_mode["on"] = True
+    app.parse_incoming_text("redirect this search", "!0000000d", True, 0,
+                            network="meshtastic")
+    two_rounds = wait_for(lambda: len(paths) >= 2, timeout=8.0)
+    got_reply = wait_for_replies(app, 1, timeout=4.0)
+    redirect_mode["on"] = False
+    check("a redirected tool round does not re-issue the request to the redirect target",
+          idle and two_rounds and len(paths) >= 2 and "/moved" not in paths,
+          f"idle={idle} two_rounds={two_rounds} paths={paths} posts={len(bodies)} "
+          f"reply={got_reply} sent={sent}")
+    check("a redirected tool round cannot answer with text from the redirect target",
+          all("REDIRECT-TARGET" not in s for s in sent), f"sent={sent}")
 
     failed = [name for name, ok, _ in checks if not ok]
     print(f"\n{len(checks) - len(failed)}/{len(checks)} integration checks passed")

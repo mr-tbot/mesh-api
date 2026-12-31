@@ -45,6 +45,22 @@ _WARN_LOCK = threading.Lock()
 _warned_missing_ddgs = False
 
 
+def _describe_number(value) -> str:
+    """A short, safe description of a rejected number for a warning line.
+
+    The warning has to say enough for an operator to find the line in their config,
+    but a rejected value is exactly the kind of thing that should not be echoed back
+    in full: a hand-edited deadline can be hundreds of digits long, and the same
+    helper feeds log lines. So a huge integer is described by its size, which is the
+    useful fact about it, and anything else is shown clipped.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        digits = len(str(abs(value)))
+        if digits > 15:
+            return f"an integer with {digits} digits, too large to represent"
+    return repr(value)[:60]
+
+
 def _is_finite_positive(value) -> bool:
     """Is this a usable number of seconds, asked in a way that cannot raise?
 
@@ -93,7 +109,8 @@ class WebToolsConfig:
             raise ValueError('web_tools.region must be a region such as us-en or wt-wt')
         if (type(self.deadline_seconds) not in (float, int)
                 or not _is_finite_positive(self.deadline_seconds)):
-            raise ValueError('web_tools.deadline_seconds must be finite and positive')
+            raise ValueError('web_tools.deadline_seconds must be finite and positive '
+                             f'(got {_describe_number(self.deadline_seconds)})')
         for name, minimum in (
             ('max_tool_calls', 0), ('max_tool_rounds', 0), ('max_results', 1),
             ('max_snippet_chars', 1), ('max_result_chars', _MIN_RESULT_CHARS),

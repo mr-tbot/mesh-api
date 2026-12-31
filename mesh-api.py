@@ -1679,9 +1679,16 @@ def _ai_post(url, headers, payload, timeout, provider_name, allow_redirects=True
     and the tool loop treats a failure as an unknown outcome without forwarding a
     third-party message.
 
-    ``allow_redirects=False`` is for the tool loop: a redirect would move the
-    same API key and body to a host the operator never configured. The plain
-    sender keeps the requests default so existing behaviour is untouched.
+    ``allow_redirects=False`` is for the tool loop, so the destination of a tool
+    round stays the one the operator configured. What a redirect would otherwise do
+    depends on the status and on whether the host changes: measured against
+    requests 2.34.2, a same-origin 301/302/303 re-sends as GET with the Authorization
+    header kept and the body dropped, a same-origin 307/308 re-sends as POST with the
+    header and the body both kept, and once the host (or even the port) changes the
+    Authorization header is dropped while a 307/308 still re-sends the body. In every
+    case the body the loop parses comes back from a destination the operator never
+    configured. Refusing redirects avoids depending on which of those rules applies.
+    The plain sender keeps the requests default so existing behaviour is untouched.
     """
     r = requests.post(url, headers=headers, json=payload, timeout=timeout,
                       allow_redirects=allow_redirects)
@@ -2065,18 +2072,36 @@ def _deliver_ai_reply(ctx, text):
         print(f"⚠️ Web tools reply failed: {e}")
 
 
+# Bad booleans are reported, but reported once per spelling. The scope flags are
+# consulted for every message that reaches the AI path, so an unbounded warning
+# here turns one typo in config.json into a line of log per radio message, which
+# buries the rest of the log on an install that forwards it. The set is bounded:
+# eight distinct bad spellings per name is enough to make the mistake obvious, and
+# a name cannot accumulate more warnings than that no matter how long the process
+# runs or how creative the config gets.
+_WEB_TOOLS_FLAG_WARNED = {}
+_WEB_TOOLS_FLAG_WARN_LIMIT = 8
+
+
 def _web_tools_config_flag(name, default):
     """Read a web_tools boolean strictly.
 
     A string in JSON is not a boolean, and bool("false") is True: an operator who
     writes "allow_channels": "false" means off and must get off. Anything that is
     not a real bool falls back to the documented default with a warning, so the
-    mistake is visible instead of silently widening who can trigger a search.
+    mistake is visible instead of silently widening who can trigger a search. The
+    fallback is applied on every call; only the warning is deduplicated, so a
+    misconfigured scope flag cannot fill the log once per message.
     """
     value = WEB_TOOLS_CONFIG.get(name, default)
     if isinstance(value, bool):
         return value
-    print(f"⚠️ web_tools.{name} must be true or false; using {default}.")
+    seen = _WEB_TOOLS_FLAG_WARNED.setdefault(name, set())
+    key = repr(value)
+    if key not in seen:
+        if len(seen) < _WEB_TOOLS_FLAG_WARN_LIMIT:
+            seen.add(key)
+            print(f"⚠️ web_tools.{name} must be true or false; using {default}.")
     return default
 
 
@@ -2221,9 +2246,14 @@ def _complete_with_web_tools(prompt, route, provider_label, timeout,
         # so web_tools.deadline_seconds would bound only the gaps between calls,
         # which is not what the setting says it does.
         eff = eff_timeout if timeout is None else min(float(timeout), float(eff_timeout))
-        # Redirects are refused here (the plain sender keeps its existing behaviour):
-        # following one would hand the same bearer token to a host the operator never
-        # configured, and a search round can already be steered by page content.
+        # Redirects are refused here (the plain sender keeps its existing behaviour).
+        # A redirect can move this POST to a different destination, and requests then
+        # decides what survives the move: the bearer is kept on a same-origin redirect
+        # and dropped when the host changes, while a 307/308 re-sends the request body
+        # either way. Whichever way that falls out, the completion the loop would parse
+        # comes from somewhere the operator did not configure, and a search round is
+        # already handling untrusted text. See the _ai_post docstring for the measured
+        # behaviour.
         return _ai_post(url, headers, _payload, eff, provider_label,
                         allow_redirects=False)
 

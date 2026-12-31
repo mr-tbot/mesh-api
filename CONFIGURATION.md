@@ -235,7 +235,7 @@ handled before it on the same thread.
 | `max_results` | 5 | Search hits returned to the model. |
 | `max_snippet_chars` | 360 | Per-hit snippet length. |
 | `max_result_chars` | 3200 | Total search text added to one request. |
-| `deadline_seconds` | 30 | Deadline for the whole request, model calls and searches included. It is enforced per operation: each model POST and each search gets only the time left, and no new work starts once it has passed. It cannot cut short an operation that is already in flight, so a slow provider can still answer a moment after the deadline. |
+| `deadline_seconds` | 30 | Timeout budget for one tool round, counted from when the round starts rather than from when it was queued. Each model POST gets the smaller of the endpoint timeout and the budget left as its connect/read timeout, and the search library gets the budget left. No new model POST or search starts once the budget has been used up. It is not a wall-clock cap on the answer: a provider that keeps trickling a response is still read to the end and its answer is still used, so the reply can land after the budget is gone and nothing bounds how far after. |
 | `per_sender_per_minute` | 2 | Admissions per radio sender per minute. |
 | `global_per_minute` | 12 | Admissions across the installation per minute. |
 | `max_queue` | 3 | Jobs allowed to wait (1 to 32; at least one, plus the one in flight). A written `0` is accepted and treated as 1 with a warning, because `0` means *unbounded* to the queue object, which is the opposite of what writing 0 looks like. |
@@ -251,10 +251,12 @@ The per-sender and global limits are token buckets, not sliding windows: after a
 minute a sender can spend its whole allowance at once (`per_sender_per_minute`
 searches back to back), and one endpoint still only runs one search at a time.
 
-Two things the deadline does **not** do: it cannot interrupt a model call or a search
-that has already overrun its own timeout, and it does not stop a provider from
-returning a long answer. It bounds when new work starts and how much time is left for
-the work that follows.
+What the deadline does **not** do: it never cancels a model call or a search that is
+already in flight, and it is not a delivery deadline. A transport timeout is a
+connect/read timeout, not a total wall clock, so a provider that dribbles a response
+every few seconds is still completed and its answer is still sent, measurably after the
+budget expired. What it bounds is the timeout given to each operation and whether any
+further operation in that round is started at all.
 
 **What is still exposed.** Turn search on only where you accept these:
 
@@ -283,13 +285,18 @@ the work that follows.
   unanswered until you ask again.
 - A searched answer is put through the same output sanitizer and length limit as every
   other AI reply.
-- Tool rounds never follow a redirect: a model endpoint that answers with one gets an
-  error instead of a second request to a host the operator never configured. This is not
-  about the API key alone — `requests` drops the `Authorization` header when a redirect
-  changes host, but it still follows the redirect and still returns the redirected body,
-  and search results are already untrusted text that can point at another page. Refusing
-  the redirect bounds where a tool round can go instead of relying on one header detail.
-  (The plain senders keep the `requests` default; this applies only to tool rounds.)
+- Tool rounds never follow a redirect: a model endpoint that answers with one gets a
+  non-200 that is handled as no completion, instead of a second request somewhere else.
+  A redirect can change the destination of a tool round, including to a different host,
+  and what survives the move is up to the client: measured against `requests` 2.34.2, a
+  same-origin 301/302/303 re-sends as GET with the `Authorization` header kept and the
+  request body dropped, a same-origin 307/308 re-sends as POST with both kept, and once
+  the host or port changes the header is dropped while a 307/308 still re-sends the
+  body. Either way, the completion the loop would parse comes from a destination the
+  operator did not configure, and a search round is already handling text from outside
+  pages. Refusing the redirect keeps the destination fixed rather than depending on
+  which of those rules applies. (The plain senders keep the `requests` default; this
+  applies only to tool rounds.)
 
 Web fetch (`web_fetch`) is deliberately **not** part of this. Fetching a model-chosen
 URL from a machine that also holds your configuration and talks to your radios needs

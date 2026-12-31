@@ -7,7 +7,7 @@ behaves exactly as it did before. Two things are depended on by MCP, Telegram,
 MeshCore, the channel agents and the radio path: the value returned to the caller,
 and the one diagnostic line printed for the operator.
 
-Six provider identities are driven here rather than one. Five of them (Grok,
+Seven provider identities are driven here rather than one. Five of them (Grok,
 OpenRouter, Groq, DeepSeek, Mistral) hard-code their host inside their own wrapper,
 so they are driven through the shared helper with their real label and a loopback
 base URL; OpenAI-Compatible and one named endpoint from config are driven through
@@ -304,8 +304,15 @@ def main():
             outcome = f"ValueError: {exc}"
         except Exception as exc:  # noqa: BLE001
             outcome = f"{type(exc).__name__}: {exc}"
+        # The message has to be actionable: it names the setting and says how big
+        # the number is, without echoing four hundred digits into every log that
+        # carries the warning.
         check("an unrepresentable deadline is refused as a config error, not a crash",
-              outcome.startswith("ValueError"), outcome)
+              outcome.startswith("ValueError")
+              and "web_tools.deadline_seconds must be finite and positive" in outcome
+              and "an integer with 401 digits, too large to represent" in outcome
+              and "1000000" not in outcome,
+              outcome[:200])
 
         print(f"\n{len(attempted) - len(failures)}/{len(attempted)} checks passed")
         return 1 if failures else 0
