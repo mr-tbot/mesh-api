@@ -77,6 +77,13 @@ DEFAULTS = {
     "framing_overhead_tokens": 60,
     "store_path": "data/conversation_memory.json",
     "max_store_bytes": 512000,
+    # A /forget has to keep a small marker so a provider answer that was already
+    # in flight is still refused after the conversation is gone. Those markers
+    # are bounded: they expire after gen_guard_seconds and the count is capped by
+    # gen_guard_entries, so a stream of /forget from senders who never had a
+    # conversation cannot grow process memory without limit.
+    "gen_guard_seconds": 300,
+    "gen_guard_entries": 200,
 }
 
 
@@ -224,12 +231,20 @@ class ConversationMemory:
         self.cfg["output_reserve_tokens"] = _as_int(self.cfg, "output_reserve_tokens", 0, 4000)
         self.cfg["framing_overhead_tokens"] = _as_int(self.cfg, "framing_overhead_tokens", 0, 2000)
         self.cfg["max_store_bytes"] = _as_int(self.cfg, "max_store_bytes", 1024, 8000000)
+        # The guard window only has to outlive one provider round trip. A radio DM
+        # can arrive from a spoofed id, so both the window and the count are
+        # clamped: the cost of an attacker spamming /forget stays bounded.
+        self.cfg["gen_guard_seconds"] = _as_int(self.cfg, "gen_guard_seconds", 5, 3600)
+        self.cfg["gen_guard_entries"] = _as_int(self.cfg, "gen_guard_entries", 1, 100000)
         self.log = log or (lambda msg: print(msg))
         self._clock = clock
         self._lock = threading.RLock()
         # key -> {"turns": [...], "last_seen": iso, "bytes": int}
         self._store = {}
         self._usage = {}
+        # key -> monotonic stamp of the last generation bump, used only to expire
+        # guards for conversations that no longer exist.
+        self._gen_ts = {}
         self._warned = set()
         self._dirty = False
         self._persist_available = None  # decided on first write
@@ -293,6 +308,7 @@ class ConversationMemory:
                 self._usage = {k: v for k, v in usage.items() if isinstance(v, dict)}
             self._prune_locked(quiet=True)
             self._evict_locked()
+            self._sweep_gens_locked()
         except Exception as exc:  # unreadable, corrupt, or mid-write
             self._warn("store-load")
             self.log(f"⚠️ conversation memory: could not load {path}: {exc}")
@@ -534,7 +550,7 @@ class ConversationMemory:
         for key, _entry in ordered[: excess]:
             self._store.pop(key, None)
             self._usage.pop(key, None)
-            self._gen[key] = self._gen.get(key, 0) + 1
+            self._bump_gen(key)
         self._warn("store-evict")
 
     def _prune_locked(self, quiet=False):
@@ -553,6 +569,8 @@ class ConversationMemory:
         for key in dropped:
             self._store.pop(key, None)
             self._usage.pop(key, None)
+            self._bump_gen(key)
+        self._sweep_gens_locked()
         if dropped:
             self._dirty = True
             if not quiet:
@@ -613,6 +631,50 @@ class ConversationMemory:
                 cost -= estimate_tokens(dropped["content"])
         return replay
 
+    def _bump_gen(self, key):
+        """Raise one conversation's generation and mark when it happened.
+
+        Callers use this instead of touching ``_gen`` directly so that every bump
+        carries a timestamp: a generation for a conversation that still exists is
+        free to live forever (the conversation itself is bounded by
+        max_conversations), but a generation left behind for a conversation that
+        is gone is only needed long enough to refuse one late provider answer.
+        """
+        self._gen[key] = self._gen.get(key, 0) + 1
+        self._gen_ts[key] = self._clock()
+
+    def _sweep_gens_locked(self):
+        """Expire generation guards that can no longer protect anything.
+
+        A guard matters while an in-flight request from that conversation may
+        still land. Once the window has passed, a surviving entry only records
+        that somebody once said /forget, which is worth roughly a tenth of a
+        microsecond of memory per entry and nothing else. Left alone, a public
+        install would accumulate one permanent entry per distinct sender who ever
+        typed the command, and radio sender ids are spoofable, so that table has
+        to expire and be capped.
+        """
+        horizon = self._clock() - self.cfg["gen_guard_seconds"]
+        for key in list(self._gen):
+            if key in self._store:
+                continue
+            stamp = self._gen_ts.get(key)
+            if stamp is None or stamp <= horizon:
+                self._gen.pop(key, None)
+                self._gen_ts.pop(key, None)
+        # Guards for live conversations are never dropped, so the cap can be
+        # exceeded honestly on a busy install; the over-cap entries are the newest
+        # ones, which are the ones still worth keeping.
+        cap = self.cfg["max_conversations"] + self.cfg["gen_guard_entries"]
+        over = len(self._gen) - cap
+        if over <= 0:
+            return
+        orphans = sorted((k for k in self._gen if k not in self._store),
+                         key=lambda k: self._gen_ts.get(k, 0))
+        for key in orphans[:over]:
+            self._gen.pop(key, None)
+            self._gen_ts.pop(key, None)
+
     def generation(self, key):
         """Current generation of a conversation, for a later record_turn call."""
         with self._lock:
@@ -638,7 +700,8 @@ class ConversationMemory:
         with self._lock:
             existed = self._store.pop(key, None) is not None
             self._usage.pop(key, None)
-            self._gen[key] = self._gen.get(key, 0) + 1
+            self._bump_gen(key)
+            self._sweep_gens_locked()
             if existed:
                 self._dirty = True
         if existed:
@@ -673,7 +736,8 @@ class ConversationMemory:
             for key in keys:
                 self._store.pop(key, None)
                 self._usage.pop(key, None)
-                self._gen[key] = self._gen.get(key, 0) + 1
+                self._bump_gen(key)
+            self._sweep_gens_locked()
             if keys:
                 self._dirty = True
         if keys:
@@ -700,6 +764,11 @@ class ConversationMemory:
         id that is not a principal has no memory, so there is nothing to
         invalidate.
         """
+        if not self.enabled:
+            # Inert by the same rule as record_turn and messages_for: a disabled
+            # instance keeps no conversation state, so it must not accumulate
+            # generation guards either, whatever the caller believes.
+            return 0
         if not sender_id or not isinstance(sender_id, str):
             return 0
         network = {"mt": "mt", "mc": "mc",
@@ -717,7 +786,8 @@ class ConversationMemory:
                      if principal_matches(k, network, principal)
                      and (split_key(k) or ("", "", ""))[2] in wanted}
             for key in keys:
-                self._gen[key] = self._gen.get(key, 0) + 1
+                self._bump_gen(key)
+            self._sweep_gens_locked()
             return len(keys)
 
     def purge(self):
@@ -725,8 +795,9 @@ class ConversationMemory:
         with self._lock:
             count = len(self._store)
             for key in list(self._store) + list(self._gen):
-                self._gen[key] = self._gen.get(key, 0) + 1
+                self._bump_gen(key)
             self._store = {}
+            self._sweep_gens_locked()
             self._usage = {}
             self._dirty = True
         self.flush(force=True)
@@ -742,6 +813,7 @@ class ConversationMemory:
                 "retention_days": self.cfg["retention_days"],
                 "max_context_tokens": self.cfg["max_context_tokens"],
                 "store_path": self.store_path,
+                "generation_guards": len(self._gen),
                 "last_usage": dict(self._usage),
             }
 

@@ -2330,8 +2330,12 @@ def handle_command(cmd, full_text, sender_id):
     # for a first message there is nothing on disk to delete yet, so the
     # generation bump is the part that actually honours the request.
     conversation_memory.invalidate_sender(prefix, sender_id, scopes=("dm",))
-    removed = conversation_memory.forget_sender(prefix, sender_id, scopes=("dm",))
-    if removed and not conversation_memory.flush(force=True):
+    conversation_memory.forget_sender(prefix, sender_id, scopes=("dm",))
+    # The store is confirmed by an unconditional forced flush rather than by
+    # whether this sender happened to have rows: a reply that differs depending on
+    # whether history existed would quietly answer a question the requester asked
+    # about them, and a write that failed is worth reporting to whoever asked.
+    if not conversation_memory.flush(force=True):
       return ("⚠️ Cleared your history in this run, but the store file could not be "
               "written, so it may come back after a restart.")
     # One answer for both cases. "Nothing was stored" versus "cleared N

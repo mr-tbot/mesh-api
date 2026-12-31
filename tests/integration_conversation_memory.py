@@ -303,7 +303,27 @@ def main():
     #     populated store.
     check("idle prune sweep is safe", app.conversation_memory.prune() >= 0)
 
-    # 12. A second install with memory off must not intercept /forget and must not
+    # 12. A stream of /forget from senders who never had a conversation must not
+    #     leave a permanent table behind. On an open install radio sender ids are
+    #     spoofable, so this is a remote vector, and it goes through the real
+    #     router rather than the store API.
+    for i in range(1000):
+        app.parse_incoming_text("/forget", f"!{i:08x}", True, 0, network="meshtastic")
+    guards = app.conversation_memory.stats()["generation_guards"]
+    bound = (app.conversation_memory.cfg["max_conversations"]
+             + app.conversation_memory.cfg["gen_guard_entries"])
+    check("a flood of /forget from strangers stays bounded",
+          guards <= bound,
+          f"guards={guards} bound={bound} "
+          f"(max_conversations={app.conversation_memory.cfg['max_conversations']}, "
+          f"gen_guard_entries={app.conversation_memory.cfg['gen_guard_entries']})")
+    reply_flood, _bf = dm("/forget")
+    check("the flood did not change what /forget says to a real sender",
+          reply_flood is not None and "cleared" in reply_flood.lower()
+          and "could not be written" not in reply_flood,
+          f"reply={reply_flood!r}")
+
+    # 13. A second install with memory off must not intercept /forget and must not
     #     open a store at all.
     rundir2 = tempfile.mkdtemp(prefix="meshapi-it-memory-off-")
     os.makedirs(os.path.join(rundir2, "data"), exist_ok=True)

@@ -319,7 +319,9 @@ needs a restart.
   "output_reserve_tokens": 300,
   "framing_overhead_tokens": 60,
   "store_path": "data/conversation_memory.json",
-  "max_store_bytes": 512000
+  "max_store_bytes": 512000,
+  "gen_guard_seconds": 300,
+  "gen_guard_entries": 200
 }
 ```
 
@@ -340,6 +342,8 @@ falls back to the default rather than stopping the bot.
 | `framing_overhead_tokens` | `60` | 0–2000 | Flat allowance for message-role framing in the same estimate. It does not grow with the number of replayed messages. |
 | `store_path` | `data/conversation_memory.json` | — | Where the store is written, relative to the working directory. Must be inside a directory that survives a container rebuild. |
 | `max_store_bytes` | `512000` | 1024–8000000 | Refuses to load a store file larger than this, and trims then refuses to write a snapshot larger than this, so the process can never write a file its next start would reject. |
+| `gen_guard_seconds` | `300` | 5–3600 | How long a `/forget` keeps its marker that an answer already in flight must not be stored. Raise it if your provider routinely takes longer than this to answer; it only needs to outlive one round trip. |
+| `gen_guard_entries` | `200` | 1–100000 | How many of those markers may exist for conversations that are no longer stored, on top of `max_conversations`. Together they bound what a stream of `/forget` from senders who never had a conversation can occupy in memory. |
 
 **Scope.** A conversation is keyed by network, principal and scope, never by sender alone,
 and the accepted shapes are narrow:
@@ -365,10 +369,21 @@ and disclosed here rather than quietly trusted. And a scope is not partitioned b
 channel agent pins a different provider from the global one, the same conversation scope can be
 replayed to either provider.
 
+**Bounded by design.** Conversations are capped by `max_conversations`, each conversation by
+turns and bytes, the whole file by `max_store_bytes`, and the per-request context by
+`max_context_tokens`. `/forget` also leaves a short-lived marker so a provider answer that was
+already on its way is still refused after the delete; those markers expire after
+`gen_guard_seconds` and are capped by `gen_guard_entries`, because on an open install radio
+sender ids are spoofable and a stream of `/forget` from strangers must not become an unbounded
+table in the process. A marker for a conversation that still exists is never swept, so the
+refusal of a late answer does not depend on how much `/forget` traffic somebody else generated.
+
 A private direct message is never replayed into a channel reply, even with
 `include_channels: true`: the scopes are separate keys. Anything that calls the AI without
-message context (an extension, the MCP `mesh_ai_query` tool, a named endpoint used from a
-channel agent) gets no memory.
+message context (an extension, the MCP `mesh_ai_query` tool) gets no memory; a named endpoint
+pinned by a channel agent is **not** in that group, because the channel agent is answering an
+inbound message, so with `include_channels: true` its channel conversation is replayed and
+stored like any other channel conversation, and with it off nothing is.
 
 **Providers covered.** Only routes whose request is assembled by the shared OpenAI-compatible
 builder: the `ai_provider` values `openai_compatible`, `openrouter`, `groq`, `deepseek`,

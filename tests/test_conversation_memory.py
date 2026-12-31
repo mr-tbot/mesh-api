@@ -435,8 +435,10 @@ class TestPersistence(unittest.TestCase):
         """
         mem = ConversationMemory(mem_cfg(self.tmp))
         key = f"mt|{MT}|dm"
-        gen = mem.generation(key)          # the key enters the map when the
-                                           # request is built, before any write
+        # generation() only reads the map, so a conversation that was never
+        # written has no entry here at all. That is why the handler has to
+        # invalidate by identity instead of scanning the map.
+        gen = mem.generation(key)
         self.assertEqual(mem.stats()["conversations"], 0)
         self.assertEqual(mem.forget_sender("mt", MT), 0)
         self.assertEqual(mem.invalidate_sender("mt", MT), 1)
@@ -456,6 +458,80 @@ class TestPersistence(unittest.TestCase):
         self.assertEqual(mem.generation("mt|whoever|dm"), 0)
         self.assertEqual(mem.invalidate_sender("mt", None), 0)
         self.assertEqual(mem.invalidate_sender("mt", MT, scopes=()), 0)
+
+    def test_invalidate_sender_is_inert_when_memory_is_disabled(self):
+        """Symmetry with record_turn and messages_for.
+
+        The router never reaches this with memory off, but the guard should not
+        depend on that: a disabled instance must not record anything at all.
+        """
+        mem = ConversationMemory(mem_cfg(self.tmp, enabled=False))
+        self.assertFalse(mem.enabled)
+        self.assertEqual(mem.invalidate_sender("mt", MT), 0)
+        self.assertEqual(mem.generation(f"mt|{MT}|dm"), 0)
+
+    def test_generation_guards_are_bounded_against_sender_spam(self):
+        """/forget from many senders who never had a conversation.
+
+        Radio sender ids are spoofable, so a stream of /forget from ids that were
+        never stored must not become a permanent per-id table in the process. The
+        bound is max_conversations plus gen_guard_entries.
+        """
+        mem = ConversationMemory(mem_cfg(self.tmp, max_conversations=5, gen_guard_entries=20))
+        key = f"mt|{MT}|dm"
+        mem.record_turn(key, "asked", "answered")
+        for i in range(500):
+            mem.invalidate_sender("mt", f"!{i:08x}")
+            self.assertLessEqual(mem.stats()["generation_guards"], 25)
+        # The spam neither raised the live conversation's generation nor dropped
+        # anything it stored: /forget from somebody else is not a reason to stop
+        # remembering this conversation.
+        self.assertEqual(mem.generation(key), 0)
+        self.assertEqual(len(mem.messages_for(key, "x")), 2)
+
+    def test_guard_for_a_live_conversation_outlives_the_window(self):
+        """An invalidation is not swept while its conversation still exists.
+
+        A /forget during an in-flight exchange can leave the conversation in the
+        store (only an older exchange was deleted), so the generation that blocks
+        the late answer must survive the expiry sweep, not just the sweep that
+        drops guards for conversations that are gone.
+        """
+        clock = {"t": 1000.0}
+        mem = ConversationMemory(mem_cfg(self.tmp, gen_guard_seconds=60), clock=lambda: clock["t"])
+        key = f"mt|{MT}|dm"
+        mem.record_turn(key, "earlier question", "earlier answer")
+        gen = mem.generation(key)
+        self.assertEqual(mem.invalidate_sender("mt", MT), 1)
+        self.assertEqual(mem.generation(key), gen + 1)
+        clock["t"] += 600
+        mem.invalidate_sender("mt", "!00000002")     # runs the sweep
+        self.assertEqual(mem.generation(key), gen + 1)
+        mem.record_turn(key, "late question", "late answer", expect_gen=gen)
+        self.assertEqual([t["content"] for t in mem.messages_for(key, "x")],
+                         ["earlier question", "earlier answer"])
+
+    def test_generation_guards_expire_once_the_window_has_passed(self):
+        """A guard only has to outlive one provider round trip."""
+        clock = {"t": 1000.0}
+        mem = ConversationMemory(mem_cfg(self.tmp, gen_guard_seconds=60), clock=lambda: clock["t"])
+        key = f"mt|!00000001|dm"
+        self.assertEqual(mem.invalidate_sender("mt", "!00000001"), 1)
+        self.assertEqual(mem.generation(key), 1)
+        # Inside the window the guard still protects, so the late write is refused.
+        clock["t"] += 30
+        mem.invalidate_sender("mt", "!00000002")
+        self.assertEqual(mem.generation(key), 1)
+        # Past the window a guard for a conversation that does not exist is
+        # dropped. record_turn never raises a generation itself, so a stored
+        # conversation with no /forget has no guard to keep.
+        clock["t"] += 61
+        mem.invalidate_sender("mt", "!00000003")
+        self.assertEqual(mem.generation(key), 0)
+        self.assertEqual(mem.generation(f"mt|!00000002|dm"), 0)
+        # An expired guard does not silently re-open the conversation it was
+        # guarding: the store is still empty for that sender.
+        self.assertEqual(mem.messages_for(key, "x"), [])
 
 
 class TestUsageAndConfig(unittest.TestCase):
