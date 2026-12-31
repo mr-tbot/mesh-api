@@ -652,6 +652,17 @@ def main():
                         and f"using {expect}." in buf.getvalue())
         app.WEB_TOOLS_CONFIG = dict(original_web_cfg)
         check("the max_queue warning and the queue depth agree", depth_ok, " ".join(depth_log))
+        # The reason has to be right too, not just the clamp. A warning that calls
+        # a zero depth "a queue that holds nothing" describes the opposite of what
+        # the queue object does with 0, and an operator who believes it will
+        # mis-read every other queue setting in the file.
+        buf0 = io.StringIO()
+        with redirect_stdout(buf0):
+            app._validate_web_tools_settings({"max_queue": 0})
+        out0 = buf0.getvalue()
+        check("the written-zero warning says what a zero depth really means",
+              "using 1." in out0 and "unbounded" in out0 and "hold no job" not in out0,
+              out0.strip())
         # The ceiling is behaviour, not prose: an oversize depth must be clamped
         # where the queue is built, or a config typo turns into an unbounded
         # backlog of radio replies.

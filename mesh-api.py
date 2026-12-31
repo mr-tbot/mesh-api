@@ -637,8 +637,14 @@ def _validate_web_tools_settings(cfg: dict):
                 # written 0 is the floor rather than the default, and for an
                 # out-of-range size is the nearest bound.
                 effective = _effective_int_setting(cfg, key)
-                extra = (" A depth of 0 would hold no job at all, so the floor is "
-                         "used instead." if key == "max_queue" and value == 0 else "")
+                # Say what the written value would actually do. To the queue
+                # object 0 is not "no capacity", it is no limit at all, which is
+                # the opposite of what writing 0 asks for; a warning that
+                # describes it as a queue that holds nothing teaches the operator
+                # the wrong thing about their own config.
+                extra = (" A depth of 0 means an unbounded queue, which is the "
+                         "opposite of what it looks like, so the floor is used "
+                         "instead." if key == "max_queue" and value == 0 else "")
                 print(f"⚠️ web_tools.{key} must be a whole number between {low} and "
                       f"{high}; using {effective}.{extra}")
 

@@ -238,7 +238,7 @@ handled before it on the same thread.
 | `deadline_seconds` | 30 | Whole-request deadline, including model calls and searches. |
 | `per_sender_per_minute` | 2 | Admissions per radio sender per minute. |
 | `global_per_minute` | 12 | Admissions across the installation per minute. |
-| `max_queue` | 3 | Jobs allowed to wait (1 to 32; at least one, plus the one in flight). A written `0` is accepted and treated as 1 with a warning, because a zero-depth queue would silently disable a feature you have switched on. |
+| `max_queue` | 3 | Jobs allowed to wait (1 to 32; at least one, plus the one in flight). A written `0` is accepted and treated as 1 with a warning, because `0` means *unbounded* to the queue object, which is the opposite of what writing 0 looks like. |
 | `backend` | `duckduckgo` | One named engine. `auto`/`all` are rejected: they would fan out to several engines at once. |
 | `region` | `us-en` | Search region passed to the engine. |
 
