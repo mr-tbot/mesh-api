@@ -122,6 +122,33 @@ DEFAULTS = {
 }
 
 
+# Both switches are read strictly. bool("false") is True in Python, so an operator
+# who hand-edits "false" into config.json means off, and a truthy read would remember
+# conversations they refused. A value that is not a real bool falls back to the
+# documented default and is reported once per bad spelling: these keys are consulted
+# for every message that reaches the AI path, so an unbounded warning turns one typo
+# into a line of log per radio message and buries the rest of the log.
+_WARNED_BOOLS = set()
+_WARNED_BOOL_LIMIT = 8
+_WARNED_BOOL_LOCK = threading.Lock()
+
+
+def _bool(cfg, name):
+    """memory.<name> as a real boolean, or the documented default."""
+    default = DEFAULTS[name]
+    value = cfg.get(name, default)
+    if isinstance(value, bool):
+        return value
+    key = (name, repr(value))
+    with _WARNED_BOOL_LOCK:
+        warn = key not in _WARNED_BOOLS and len(_WARNED_BOOLS) < _WARNED_BOOL_LIMIT
+        if warn:
+            _WARNED_BOOLS.add(key)
+    if warn:
+        print(f"⚠️ memory.{name} must be true or false; using {str(default).lower()}.")
+    return default
+
+
 def _utcnow():
     return datetime.now(timezone.utc)
 
@@ -172,7 +199,7 @@ def principal_key(network, sender_id, is_direct, channel_index=None, cfg=None, v
     if not sender_id or not isinstance(sender_id, str):
         return None
     network = (network or "").lower()
-    if not is_direct and not cfg.get("include_channels", DEFAULTS["include_channels"]):
+    if not is_direct and not _bool(cfg, "include_channels"):
         return None
     if not isinstance(channel_index, int) or isinstance(channel_index, bool):
         # A channel index that is not an integer is a routing bug, not a scope.
@@ -318,7 +345,7 @@ class ConversationMemory:
 
     @property
     def enabled(self):
-        return bool(self.cfg.get("enabled", False))
+        return _bool(self.cfg, "enabled")
 
     @property
     def store_path(self):

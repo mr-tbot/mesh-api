@@ -18,7 +18,7 @@ from conversation_memory import (  # noqa: E402
     principal_key,
 )
 
-MT = "!dfffd31d"
+MT = "!11223344"
 MC = "!mc-01234567"
 
 
@@ -1024,6 +1024,63 @@ class TestGuardLifetimeUnderPressure(unittest.TestCase):
         self.assertEqual(mem.stats()["conversations"], 2)
         self.assertEqual([t["content"] for t in mem.messages_for(other, "x")],
                          ["second question", "second answer"])
+
+
+class TestBooleanSwitches(unittest.TestCase):
+    """The two memory switches are read as booleans, not as truthiness.
+
+    bool("false") is True in Python. An operator who hand-edits "false" into
+    config.json means off, and a truthy read would start remembering conversations
+    they refused, which is the setting with the least room for surprise: it decides
+    whether a file of past conversations exists on the machine at all. A quoted value
+    falls back to the documented default, and says so once per bad spelling rather
+    than once per message.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmpdir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_quoted_false_does_not_enable_channel_memory(self):
+        for bad in ("false", "False", 0, [], "no"):
+            self.assertIsNone(
+                principal_key("meshtastic", MT, False, 0, {"include_channels": bad}),
+                bad)
+
+    def test_quoted_true_does_not_enable_channel_memory_either(self):
+        # Not a boolean, so the documented default stands. Silently honouring
+        # "true" would leave the same config file meaning different things
+        # depending on whose parser read it.
+        self.assertIsNone(principal_key("meshtastic", MT, False, 0,
+                                        {"include_channels": "true"}))
+
+    def test_real_booleans_are_honoured(self):
+        self.assertEqual(
+            principal_key("meshtastic", MT, False, 0, {"include_channels": True}),
+            f"mt|{MT}|ch0")
+        self.assertIsNone(principal_key("meshtastic", MT, False, 0,
+                                       {"include_channels": False}))
+
+    def test_quoted_false_does_not_enable_the_store(self):
+        mem = ConversationMemory(mem_cfg(self.tmpdir, enabled="false"))
+        self.assertIs(mem.enabled, False)
+
+    def test_bad_switch_is_reported_once_per_spelling(self):
+        import io
+        import contextlib
+        from conversation_memory import _WARNED_BOOLS
+        _WARNED_BOOLS.clear()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            for _ in range(5):
+                principal_key("meshtastic", MT, False, 0, {"include_channels": "false"})
+            principal_key("meshtastic", MT, False, 0, {"include_channels": 1})
+        lines = [line for line in buf.getvalue().splitlines() if "include_channels" in line]
+        self.assertEqual(len(lines), 2, buf.getvalue())
+        _WARNED_BOOLS.clear()
 
 
 if __name__ == "__main__":

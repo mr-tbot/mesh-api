@@ -12,7 +12,9 @@ channel agent and then fail loudly if the request never arrives.
 
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -138,12 +140,12 @@ def main():
         checks.append((name, ok, detail))
         print(("PASS  " if ok else "FAIL  ") + name + (f"   {detail}" if detail else ""))
 
-    def dm(text, node="!dfffd31d"):
+    def dm(text, node="!11223344"):
         received.clear()
         reply = app.parse_incoming_text(text, node, True, 0, network="meshtastic")
         return reply, (received[-1] if received else None)
 
-    def ch(text, node="!dfffd31d", channel=1):
+    def ch(text, node="!11223344", channel=1):
         received.clear()
         reply = app.parse_incoming_text(text, node, False, channel, network="meshtastic")
         return reply, (received[-1] if received else None)
@@ -155,7 +157,7 @@ def main():
 
     # A caller cannot name a conversation scope directly.
     try:
-        app.get_ai_response("x", memory_key="mt|!dfffd31d|dm")
+        app.get_ai_response("x", memory_key="mt|!11223344|dm")
         check("get_ai_response accepts no raw memory_key", False, "keyword was accepted")
     except TypeError as exc:
         check("get_ai_response accepts no raw memory_key", "memory_key" in str(exc), str(exc))
@@ -179,7 +181,7 @@ def main():
           stats["conversations"] == 1 and stats["turns"] == 4,
           json.dumps({"conversations": stats["conversations"], "turns": stats["turns"]}))
     check("usage captured as telemetry from the provider",
-          stats["last_usage"].get("mt|!dfffd31d|dm", {}).get("source") == "provider",
+          stats["last_usage"].get("mt|!11223344|dm", {}).get("source") == "provider",
           json.dumps(stats["last_usage"]))
     check("state file written where config said",
           os.path.exists(app.conversation_memory.store_path), app.conversation_memory.store_path)
@@ -202,8 +204,8 @@ def main():
               f"roles={roles(received[-1])} blob={blob[:120]}")
     check("context-free call records nothing",
           app.conversation_memory.stats()["turns"] == 6   # 2 DM + 1 other-node DM, unchanged
-          and "mt|!dfffd31d|dm" in app.conversation_memory._store
-          and len(app.conversation_memory.messages_for("mt|!dfffd31d|dm", "x")) == 4,
+          and "mt|!11223344|dm" in app.conversation_memory._store
+          and len(app.conversation_memory.messages_for("mt|!11223344|dm", "x")) == 4,
           json.dumps(app.conversation_memory.stats()))
 
     # 5. Channel with an agent and channel memory off: the request must be sent,
@@ -221,7 +223,7 @@ def main():
     app.conversation_memory.cfg["include_channels"] = True
     _r6a, body6a = ch("channel question one")
     check("channel scope now records a conversation",
-          app.conversation_memory.messages_for("mt|!dfffd31d|ch1", "x") != [],
+          app.conversation_memory.messages_for("mt|!11223344|ch1", "x") != [],
           json.dumps(list(app.conversation_memory._store)))
     _r6b, body6b = ch("channel question two")
     check("second channel request replays the channel exchange",
@@ -251,7 +253,7 @@ def main():
     # 9. /forget from a DM clears that sender, acknowledges without counts.
     reply9, _b9 = dm("/forget")
     check("/forget from a DM clears only that sender",
-        app.conversation_memory.messages_for("mt|!dfffd31d|dm", "x") == []
+        app.conversation_memory.messages_for("mt|!11223344|dm", "x") == []
         and app.conversation_memory.messages_for("mt|!00000002|dm", "x") != [],
         f"reply={reply9!r}")
     check("/forget acknowledgement carries no counts",
@@ -263,14 +265,14 @@ def main():
     # 10. /forget while the provider is still answering must not be undone by the
     #     late write from the in-flight request.
     dm("question that will be forgotten mid-flight")
-    key = "mt|!dfffd31d|dm"
+    key = "mt|!11223344|dm"
     gen_before = app.conversation_memory.generation(key)
     pause.set()
     worker = threading.Thread(target=lambda: app.parse_incoming_text(
-        "stalled question", "!dfffd31d", True, 0, network="meshtastic"), daemon=True)
+        "stalled question", "!11223344", True, 0, network="meshtastic"), daemon=True)
     worker.start()
     paused.wait(10)
-    app.parse_incoming_text("/forget", "!dfffd31d", True, 0, network="meshtastic")
+    app.parse_incoming_text("/forget", "!11223344", True, 0, network="meshtastic")
     resume.set()
     worker.join(15)
     pause.clear()
@@ -445,7 +447,7 @@ def main():
         check("memory-off install has no store object", app2.conversation_memory is None,
               repr(app2.conversation_memory))
         received.clear()
-        reply_off = app2.parse_incoming_text("/forget", "!dfffd31d", True, 0, network="meshtastic")
+        reply_off = app2.parse_incoming_text("/forget", "!11223344", True, 0, network="meshtastic")
         check("memory-off install does not answer /forget as a built-in",
               "stored" not in (reply_off or "").lower() and "Cleared" not in (reply_off or ""),
               f"reply={reply_off!r}")
@@ -530,6 +532,69 @@ def main():
     finally:
         for name, value in saved.items():
             setattr(app, name, value)
+
+    # The same rule checked where it actually matters: at startup, in a real process,
+    # reading a config a person edited by hand. In-process calls cannot show that the
+    # gate runs during import, nor that a quoted value is survivable rather than fatal.
+    boot_dir = tempfile.mkdtemp(prefix="meshapi-boot-memory-")
+    with open(os.path.join(boot_dir, "config.json"), "w", encoding="utf-8") as fh:
+        json.dump({"meshtastic_enabled": False, "meshcore": {"enabled": False},
+                   "memory": {"enabled": "false", "include_channels": "true"}}, fh, indent=2)
+    boot = subprocess.run(
+        [sys.executable, "-c",
+         "import sys; sys.path.insert(0, %r); m = __import__('mesh-api'); "
+         "print('BOOTMEM store', m.conversation_memory, 'flag', m._memory_enabled_flag())"
+         % ROOT],
+        cwd=boot_dir, capture_output=True, text=True, timeout=180)
+    boot_out = boot.stdout + boot.stderr
+    check("a quoted memory switch boots quietly off, named once, with no store",
+          boot.returncode == 0 and "Traceback" not in boot_out
+          and "memory.enabled must be true or false; using false" in boot_out
+          and "BOOTMEM store None flag False" in boot_out,
+          f"rc={boot.returncode} warns={[l for l in boot_out.splitlines() if 'memory.' in l][:3]} "
+          f"last={(boot.stdout.strip().splitlines() or [''])[-1]!r}")
+    shutil.rmtree(boot_dir, ignore_errors=True)
+
+    # The settings page. There is no browser in this suite, so these are source pins
+    # on the page the app serves: both switches exist, are wired in both directions,
+    # and saving the form cannot delete the memory keys the form does not show. The
+    # defaults are pinned against the code's own reading of the config so the two
+    # cannot drift apart.
+    src = open(os.path.join(ROOT, "mesh-api.py"), encoding="utf-8").read()
+    memory_mod = __import__("conversation_memory")
+    for cid in ("cfg_memory_enabled", "cfg_memory_include_channels"):
+        check(f"settings page carries {cid}",
+              f'<input type="checkbox" id="{cid}">' in src
+              and f"setCfgVal('{cid}'" in src and f"cfgVal('{cid}')" in src)
+    check("the form shows both switches at the default the code uses",
+          "mem.enabled === true" in src and "mem.include_channels === true" in src
+          and memory_mod.DEFAULTS["enabled"] is False
+          and memory_mod.DEFAULTS["include_channels"] is False)
+    check("saving the form keeps memory keys it has no field for",
+          "cfg.memory = Object.assign({}, (_loadedConfig && _loadedConfig.memory) || {}" in src)
+    check("the shipped config writes the switches as real booleans",
+          isinstance(stock.get("memory", {}).get("enabled"), bool)
+          and isinstance(stock.get("memory", {}).get("include_channels"), bool),
+          repr({k: stock.get("memory", {}).get(k)
+                for k in ("enabled", "include_channels")}))
+
+    # A quoted "false" has to mean off. This one is checked at the startup gate as
+    # well as in the module, because the gate decides whether a store is built at
+    # all, and a store that exists but stays quiet is a confusing thing to debug.
+    saved_cfg = dict(app.MEMORY_CONFIG)
+    try:
+        app.MEMORY_CONFIG["enabled"] = "false"
+        check("a quoted memory.enabled does not turn memory on",
+              app._memory_enabled_flag() is False)
+        app._setup_conversation_memory()
+        check("a quoted memory.enabled builds no store at startup",
+              app.conversation_memory is None, repr(app.conversation_memory))
+    finally:
+        app.MEMORY_CONFIG.clear()
+        app.MEMORY_CONFIG.update(saved_cfg)
+        app._setup_conversation_memory()
+    check("memory comes back after the quoted-value section",
+          app.conversation_memory is not None)
 
     failed = [name for name, ok, _ in checks if not ok]
     print(f"\n{len(checks) - len(failed)}/{len(checks)} integration checks passed")

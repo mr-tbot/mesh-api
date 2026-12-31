@@ -306,6 +306,13 @@ The optional `memory` block changes that for **direct messages**, keeping each s
 recent exchanges and replaying them into the next request. It is **off by default** and
 needs a restart.
 
+Turn it on with **Remember recent conversations** in the 💬 Conversation Memory section of
+the settings page, or by hand in `config.json`. That section carries two switches: direct
+messages, and channel conversations separately. Everything else in the table below stays on
+the raw JSON tab. Both switches must be real JSON booleans: `"false"` is not `false`, and a
+value that is not a boolean falls back to the documented default with a warning at startup
+rather than switching memory on for an operator who meant to turn it off.
+
 ```jsonc
 "memory": {
   "enabled": false,

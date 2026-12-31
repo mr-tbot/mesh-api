@@ -729,6 +729,24 @@ def _memory_guard_timeout_check(mem):
                    f"more of them protected.")
 
 
+def _memory_enabled_flag():
+    """memory.enabled read strictly, with or without the module importable.
+
+    bool("false") is True in Python. An operator who hand-edits "false" into the
+    config means off, and a truthy read would start remembering conversations they
+    refused, which is the one setting in this feature that decides whether a store
+    file exists at all. Read the same way the web_tools switches are read: a value
+    that is not a real boolean falls back to the documented default and says so.
+    This runs once per boot, so no warning dedup is needed here.
+    """
+    value = MEMORY_CONFIG.get("enabled", False)
+    if isinstance(value, bool):
+        return value
+    if "enabled" in MEMORY_CONFIG:
+        print("⚠️ memory.enabled must be true or false; using false.")
+    return False
+
+
 def _setup_conversation_memory():
     """Build the memory store once, from the ``memory`` config block.
 
@@ -738,11 +756,12 @@ def _setup_conversation_memory():
     overwritten by that declaration.
     """
     global conversation_memory
-    if MEMORY_CONFIG.get("enabled") and not CONVERSATION_MEMORY_AVAILABLE:
+    memory_on = _memory_enabled_flag()
+    if memory_on and not CONVERSATION_MEMORY_AVAILABLE:
         print("⚠️ memory.enabled is true but conversation_memory.py is missing; "
               "AI calls stay one-shot.")
         return
-    if not CONVERSATION_MEMORY_AVAILABLE or not MEMORY_CONFIG.get("enabled"):
+    if not CONVERSATION_MEMORY_AVAILABLE or not memory_on:
         conversation_memory = None
         return
     # A bad opt-in value must cost the operator conversation memory, not the bot.
@@ -6416,6 +6435,11 @@ def dashboard():
       setCfgVal('cfg_mcp_auth_token', mcp.auth_token);
       setCfgVal('cfg_mcp_allow_emergency', mcp.allow_emergency);
       setCfgVal('cfg_mcp_rate_limit_per_min', mcp.rate_limit_per_min);
+      // Conversation memory. Both switches are off in the shipped config, so === true
+      // is what makes an absent key show the real default instead of an empty box.
+      const mem = cfg.memory || {};
+      setCfgVal('cfg_memory_enabled', mem.enabled === true);
+      setCfgVal('cfg_memory_include_channels', mem.include_channels === true);
       // WebUI access control (v0.7.6.0)
       const wu = cfg.webui || {};
       const wa = wu.auth || {};
@@ -6522,6 +6546,13 @@ def dashboard():
         auth_token: cfgVal('cfg_mcp_auth_token'),
         allow_emergency: cfgVal('cfg_mcp_allow_emergency'),
         rate_limit_per_min: cfgVal('cfg_mcp_rate_limit_per_min')
+      });
+      // Conversation memory. The Object.assign copy keeps the retention, token and
+      // store keys that have no field on this form: a form that rebuilt the block
+      // from its own inputs would delete them the first time anyone pressed Save.
+      cfg.memory = Object.assign({}, (_loadedConfig && _loadedConfig.memory) || {}, {
+        enabled: cfgVal('cfg_memory_enabled'),
+        include_channels: cfgVal('cfg_memory_include_channels')
       });
       // WebUI access control (v0.7.6.0)
       const _wu = (_loadedConfig && _loadedConfig.webui) || {};
@@ -9127,6 +9158,15 @@ def dashboard():
               <div class="cfg-field full"><label>System Prompt</label><textarea id="cfg_system_prompt" rows="3" style="resize:vertical;"></textarea></div>
               <div class="cfg-field"><label>AI Command Prefix</label><input type="text" id="cfg_ai_command" placeholder="e.g. /ai"></div>
               <div class="cfg-toggles"><div class="cfg-field"><div class="cfg-check"><input type="checkbox" id="cfg_reply_in_channels"><label for="cfg_reply_in_channels">Reply in Channels</label></div></div><div class="cfg-field"><div class="cfg-check"><input type="checkbox" id="cfg_reply_in_directs"><label for="cfg_reply_in_directs">Reply in Direct Messages</label></div></div><div class="cfg-field"><div class="cfg-check"><input type="checkbox" id="cfg_ai_respond_on_longfast"><label for="cfg_ai_respond_on_longfast">AI Respond on LongFast</label></div></div><div class="cfg-field"><div class="cfg-check"><input type="checkbox" id="cfg_respond_to_mqtt_messages"><label for="cfg_respond_to_mqtt_messages">Respond to MQTT Messages</label></div></div></div>
+            </div>
+          </div>
+
+          <!-- Conversation memory -->
+          <div class="cfg-section">
+            <div class="cfg-section-hdr collapsed" onclick="toggleCfgSection(this)"><span class="cfg-arrow">▼</span> 💬 Conversation Memory</div>
+            <div class="cfg-section-body hidden">
+              <div class="cfg-toggles"><div class="cfg-field"><div class="cfg-check"><input type="checkbox" id="cfg_memory_enabled"><label for="cfg_memory_enabled">Remember recent conversations</label></div></div><div class="cfg-field"><div class="cfg-check"><input type="checkbox" id="cfg_memory_include_channels"><label for="cfg_memory_include_channels">Also remember channel conversations</label></div></div></div>
+              <div style="grid-column:1/-1; color:#888; font-size:0.85em; line-height:1.45;">Off by default. When it is on, the bot replays a sender's recent exchanges so follow-up questions work, bounded by a retention window and a per-sender turn cap, and <code>/forget</code> clears a conversation. Direct messages are remembered; channels are only remembered with the second switch on, and only where the radio layer can prove who sent the message. The store is a file in <code>data/</code>, which must be on a volume that survives a container rebuild. Retention size and store path are on the raw JSON tab. Changes here apply after a restart.</div>
             </div>
           </div>
 
