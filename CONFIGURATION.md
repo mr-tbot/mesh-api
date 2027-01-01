@@ -170,8 +170,153 @@ these top-level blocks (all configurable from the **⚙️ Config** editor and t
 - `webui` — dashboard and API access control: `host` (bind address), `auth` (optional login, API token, `protect_api`, `exempt_paths`), `redact_secrets`. See **WebUI access control** below.
 - `mcp` — the [MCP server](README.md#mcp-server-model-context-protocol) (disabled by default, bearer-token auth).
 - `firmware` — firmware/software update-checker settings.
+- `web_tools` — opt-in `web_search` tool calling for OpenAI-compatible endpoints (off by default). See **Web search tool calling** below.
 
 See the [CHANGELOG](CHANGELOG.md) entry for **v0.7.0 Beta** for details on each block.
+
+---
+
+## Web search tool calling
+
+`web_tools` lets the model ask for a web search instead of answering only from what
+it already knows. It is **off by default**, and nothing in the AI path changes until
+you turn it on.
+
+The search package is listed in `requirements.txt`, so a container install and a
+`pip install -r requirements.txt` source install both have it already. It costs about
+33 MB installed, almost all of it the `lxml` and `primp` binaries.
+
+Turn the feature on from the **Web Search** section of the settings page, or in
+`config.json`:
+
+```json
+"web_tools": {
+  "enabled": true,
+  "backend": "duckduckgo",
+  "endpoints": []
+}
+```
+
+The settings page carries four switches for this feature: **Allow web search**,
+**Answer from the web in direct messages**, **Answer from the web in channels**, and
+the progress note described below. Everything in the limits table stays on the raw
+JSON tab. Changes on the settings page take effect after a restart.
+
+**What it covers.** Only routes that use the OpenAI-compatible chat/completions API:
+the `grok`, `openrouter`, `groq`, `deepseek`, `mistral` and `openai_compatible`
+providers, plus **any** named endpoint in `ai_endpoints` that you list by name in
+`web_tools.endpoints` (a named endpoint's `type` only selects a default URL; all of
+them are driven through the same request builder, so all of them can carry a tool
+call). Listing any name in `web_tools.endpoints` means *only* those endpoints: the
+globally selected provider then keeps its plain request.
+
+LM Studio, the built-in `openai` route, Ollama, Claude, Gemini, Home Assistant and
+extension providers (Hermes, OpenClaw) have their own senders and payloads and are not
+touched. An endpoint you do not list keeps getting the plain one-shot request it always
+got.
+
+**Who gets it.** Direct messages only, unless you set `allow_channels` to `true`.
+Meshtastic channel 0 stays excluded even then, matching `ai_respond_on_longfast`;
+MeshCore's channel 0 follows the ordinary channel rule, as everywhere else in the
+router. `allow_dms` (default `true`) is the other side of that switch. Both must be
+written as real JSON booleans: `"false"` is not `false`, and a value that is not a
+boolean falls back to the documented default with a warning at startup rather than
+silently widening who can trigger a search.
+
+**While it is searching.** A searched turn costs a model call, a search and a second
+model call, and from the radio side that wait looks exactly like a dropped message. So
+the bot sends one short line, `One moment, looking that up.`, to the message that asked,
+at the moment the first search starts. Once per request, not once per round; never for an
+answer the model gives from memory; never to a caller that has no message to answer. Set
+`progress_notice` to `false` to drop it. The wording is a constant rather than a config
+string: it is radio traffic sharing a 200-byte packet with the AI marker, and making it
+configurable invites a per-install tuning debate nobody asked for. It is deliberately not
+model output, so "working" and "answered" stay distinguishable.
+
+Calls with no message context — the MCP `mesh_ai_query` tool, Telegram convenience
+commands, the WebUI, and any extension that calls the AI helper directly — never get
+tools, because there is no identity to hold a search against. Context is passed with
+the request rather than remembered per thread, so a context-free call can never
+inherit the routing, or the search permission, of the message that happened to be
+handled before it on the same thread.
+
+**Limits, and what they do and do not bound:**
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `max_tool_calls` | 2 | Search calls allowed across one request, not per round. |
+| `max_tool_rounds` | 2 | Follow-up model calls after a search. At most 3 model POSTs total. |
+| `max_results` | 5 | Search hits returned to the model. |
+| `max_snippet_chars` | 360 | Per-hit snippet length. |
+| `max_result_chars` | 3200 | Total search text added to one request. |
+| `deadline_seconds` | 30 | Timeout budget for one executed request turn (its model call plus any search that call triggers), counted from when that turn starts rather than from when the request was queued. A turn that runs several model calls in sequence gets the budget measured from the start of the turn, so the calls share it. Each model POST gets the smaller of the endpoint timeout and the budget left as its connect/read timeout, and the search library gets the budget left. No new model POST or search starts once the budget has been used up. It is not a wall-clock cap on the answer: a provider that keeps trickling a response is still read to the end and its answer is still used, so the reply can land after the budget is gone and nothing bounds how far after. |
+| `per_sender_per_minute` | 2 | Admissions per radio sender per minute. |
+| `global_per_minute` | 12 | Admissions across the installation per minute. |
+| `max_queue` | 3 | Jobs allowed to wait (1 to 32; at least one, plus the one in flight). A written `0` is accepted and treated as 1 with a warning, because `0` means *unbounded* to the queue object, which is the opposite of what writing 0 looks like. |
+| `backend` | `duckduckgo` | One named engine. `auto`/`all` are rejected: they would fan out to several engines at once. |
+| `region` | `us-en` | Search region passed to the engine. |
+
+Search answers are **not** retained: nothing is written to disk, and the search text
+is not replayed into later turns. Provider token usage is reported per POST for logging
+only, not billed or capped — a searched request resends the conversation, so its input
+count is not the cost of the search itself.
+
+The per-sender and global limits are token buckets, not sliding windows: after an idle
+minute a sender can spend its whole allowance at once (`per_sender_per_minute`
+searches back to back), and one endpoint still only runs one search at a time.
+
+What the deadline does **not** do: it never cancels a model call or a search that is
+already in flight, and it is not a delivery deadline. A transport timeout is a
+connect/read timeout, not a total wall clock, so a provider that dribbles a response
+every few seconds is still completed and its answer is still sent, measurably after the
+budget expired. What it bounds is the timeout given to each operation and whether any
+further operation in that round is started at all.
+
+**What is still exposed.** Turn search on only where you accept these:
+
+- A searched page can contain text written to steer the model. Search results are
+  passed to the model as data, the tool budget is enforced in code rather than by
+  asking the model to behave, and the model gets no fetch, send or shell tool — but
+  a malicious page can still make the answer wrong or trick the model into
+  requesting a search that leaks part of the conversation to a search engine.
+- Searches leave your host: the query and your public egress address go to the search
+  engine, and the question and search text go to whichever model provider you use.
+- Every search is a request to an outside service. The rate limits above are the only
+  cost ceiling; there is no per-day spend cap.
+- Web-enabled requests from the radio are answered on a single bounded worker thread,
+  including the built-in AI command, so the radio receive path stays responsive: a
+  search costs two model calls plus a lookup, and answering that inline would stall
+  every inbound message behind it, a following `/emergency` included. It means the
+  answer can arrive seconds after the question, and out of order with a later message
+  from the same person. Only one search runs per model endpoint at a time and the
+  backlog is capped by `max_queue`; when the backlog is full you get an apology
+  instead of a silent drop, and it says the feature is unavailable rather than busy when
+  nothing is actually running, so a failed start cannot wedge it shut. Calls with no message context stay inline one-shot
+  requests on the caller's own thread.
+- The answer is addressed to the message that asked for it. If the Meshtastic radio
+  reconnects while a search is running, the queued answer is dropped with a log line
+  instead of being pushed through the replacement connection, and the question stands
+  unanswered until you ask again.
+- A searched answer is put through the same output sanitizer and length limit as every
+  other AI reply.
+- Tool rounds never follow a redirect: a model endpoint that answers with one gets a
+  non-200 that is handled as no completion, instead of a second request somewhere else.
+  A redirect can change the destination of a tool round, including to a different host,
+  and what survives the move is up to the client: measured against `requests` 2.34.2, a
+  same-origin 301/302/303 re-sends as GET with the `Authorization` header kept and the
+  request body dropped, a same-origin 307/308 re-sends as POST with both kept, and once
+  the host or port changes the header is dropped while a 307/308 still re-sends the
+  body. Either way, the completion the loop would parse comes from a destination the
+  operator did not configure, and a search round is already handling text from outside
+  pages. Refusing the redirect keeps the destination fixed rather than depending on
+  which of those rules applies. (The plain senders keep the `requests` default; this
+  applies only to tool rounds.)
+
+Web fetch (`web_fetch`) is deliberately **not** part of this. Fetching a model-chosen
+URL from a machine that also holds your configuration and talks to your radios needs
+an egress boundary (address validation, redirect revalidation, byte and time caps)
+that search does not, and the extraction library's dependency chain currently declares
+a GPL-incompatible license. Treat that as a separate feature with its own design.
 
 ---
 

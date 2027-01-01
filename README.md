@@ -383,6 +383,49 @@ appears when both radios are present.
 
 ---
 
+## Web search tool calling
+
+MESH-API can let the AI ask for a **web search** before answering a direct message,
+through the standard tool-calling protocol. This is **off by default**, because a
+search is an outbound request from the machine that runs your radios. The search package
+is in `requirements.txt`, so turning the feature on is a switch rather than a build step.
+
+- Only OpenAI-compatible endpoints participate: `grok`, `openrouter`, `groq`,
+  `deepseek`, `mistral`, `openai_compatible`, and any named endpoint you list in
+  `web_tools.endpoints`. LM Studio, the built-in `openai` route, Ollama, Claude,
+  Gemini, extension and Home Assistant routes keep their existing one-shot request.
+- While a search is running the bot replies once to the asking message with
+  `One moment, looking that up.`, so a long answer is not mistaken for a dropped
+  message. Only a turn that actually searches sends it; `progress_notice: false` drops
+  it.
+- Four switches on the settings page (🌐 **Web Search**): the feature, direct messages,
+  channels, and that progress note. The rest is on the raw JSON tab. Restart to apply.
+- Direct messages only unless you set `allow_channels` (a real `true`/`false`, not the
+  string `"false"`). Calls with no message context (MCP, Telegram convenience commands,
+  the WebUI) never get tools, and never borrow the routing of an earlier message.
+- A searched answer is delivered back to the message that asked for it; if the radio
+  reconnects while the search runs, that answer is dropped rather than resent. Searched
+  answers, including those from the built-in AI command, run on one bounded worker
+  thread so the radio keeps receiving while a search is in flight.
+- Per-request budgets bound the work: at most 3 model calls (fixed), and configurable
+  defaults of 2 searches, 5 results per search and 3,200 characters of search text,
+  under a 30-second timeout budget for one executed request turn. Each model call gets
+  only the time left in that budget, never more than the endpoint's own timeout, and
+  each search gets the time left. Nothing new starts once the budget is used up. It is not a wall clock:
+  work already in flight is not cancelled and the answer can land after the budget is
+  gone. Rate limits cap requests per sender and per minute. Searched text is passed as
+  data, is not stored, and is not replayed into later turns.
+- Searched pages can still contain text meant to steer the model, and the query and
+  your egress address reach the search engine. Read the caveats before turning it on
+  for a public channel.
+
+**Search is not fetch.** Fetching a URL the model picked needs an egress boundary this
+release does not implement, so `web_fetch` is not included.
+See **[Web search tool calling](CONFIGURATION.md#web-search-tool-calling)** in
+`CONFIGURATION.md` for every setting and its default.
+
+---
+
 ## MCP Server (Model Context Protocol)
 
 v0.7.0 ships a built-in **MCP server** that exposes MESH-API's core functions

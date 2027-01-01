@@ -63,6 +63,25 @@
     "allow_emergency": false,
     "rate_limit_per_min": 120
   },
+  "web_tools": {
+    "enabled": false,
+    "backend": "duckduckgo",
+    "region": "us-en",
+    "endpoints": [],
+    "allow_dms": true,
+    "allow_channels": false,
+    "progress_notice": true,
+    "max_tool_calls": 2,
+    "max_tool_rounds": 2,
+    "max_results": 5,
+    "max_snippet_chars": 360,
+    "max_result_chars": 3200,
+    "deadline_seconds": 30,
+    "per_sender_per_minute": 2,
+    "global_per_minute": 12,
+    "max_queue": 3,
+    "_help": "web_search tool calling for OpenAI-compatible endpoints. Needs the optional ddgs package (see requirements.txt). Off by default; DMs only unless allow_channels is true; endpoints lists which named endpoints may use it. web_tools.py documents each limit."
+  },
 
   "_comment_webui": "WebUI access control (edit under Config > WebUI Access). host: address the dashboard listens on (0.0.0.0 = all interfaces; 127.0.0.1 = this machine only). auth.enabled turns on an HTTP Basic login. It covers the dashboard AND every HTTP API endpoint (/send, /messages, /nodes ...), so scripts must then send auth.api_token as 'Authorization: Bearer <token>' or 'X-API-Key'. Set auth.protect_api to false to leave /send, /messages, /nodes, /connection_status and /commands_info open while the dashboard, config, logs, restart and firmware stay behind the login. auth.exempt_paths are never covered: /mcp (own bearer token) and the webhooks outside services call; an empty list exempts nothing. Leave auth.password blank to auto-generate one on the next start (saved here and printed once to the log), or use a Werkzeug hash (pbkdf2:/scrypt:). redact_secrets masks API keys, tokens and passwords in config shown in the browser. Restart to apply.",
   "webui": {

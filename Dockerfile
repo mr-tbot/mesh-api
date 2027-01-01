@@ -23,6 +23,7 @@ WORKDIR /app
 COPY mesh-api.py .
 COPY meshcore_core.py .
 COPY mcp_server.py .
+COPY web_tools.py .
 COPY firmware_updater.py .
 COPY version.py .
 COPY requirements.txt .
