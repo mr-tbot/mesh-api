@@ -169,6 +169,7 @@ these top-level blocks (all configurable from the **⚙️ Config** editor and t
   - **BLE keys:** `ble_address` (blank = scan for a `MeshCore-*` device) and `ble_pin` (the 6-digit pairing passkey, if your node requires one). On Linux, MESH-API auto-registers a BlueZ pairing agent (via `bt-agent` from the `bluez-tools` package) that supplies `ble_pin` during pairing — install `bluez-tools` (`sudo apt install bluez-tools`) for automatic BLE pairing, and make sure the Bluetooth adapter is powered/unblocked. If the link keeps dropping right after connecting, it's usually **weak signal** — the connection banner shows the node's RSSI. Both keys are editable in the **⚙️ Config** editor and the **Setup Wizard**.
 - `webui` — dashboard and API access control: `host` (bind address), `auth` (optional login, API token, `protect_api`, `exempt_paths`), `redact_secrets`. See **WebUI access control** below.
 - `mcp` — the [MCP server](README.md#mcp-server-model-context-protocol) (disabled by default, bearer-token auth).
+- `memory` — optional per-sender conversation memory for generic AI providers (off by default). See **Conversation memory** below.
 - `firmware` — firmware/software update-checker settings.
 
 See the [CHANGELOG](CHANGELOG.md) entry for **v0.7.0 Beta** for details on each block.
@@ -296,6 +297,155 @@ MESH-API over HTTP (a script that posts to `/send`, a monitor that reads `/messa
   mapping instead, e.g. `"127.0.0.1:5000:5000"` in `docker-compose.yml`. A health check that
   requests `/dashboard` with `curl -f` fails once the login is on (it gets a 401); drop the `-f`
   or pass the credentials.
+
+### Conversation memory
+
+By default every AI call is one-shot: the request holds your system instruction and the
+message that just arrived, so a follow-up question loses the context of the one it follows.
+The optional `memory` block changes that for **direct messages**, keeping each sender's
+recent exchanges and replaying them into the next request. It is **off by default** and
+needs a restart.
+
+Turn it on with **Remember recent conversations** in the 💬 Conversation Memory section of
+the settings page, or by hand in `config.json`. That section carries two switches: direct
+messages, and channel conversations separately. Everything else in the table below stays on
+the raw JSON tab. Both switches must be real JSON booleans: `"false"` is not `false`, and a
+value that is not a boolean falls back to the documented default with a warning at startup
+rather than switching memory on for an operator who meant to turn it off.
+
+```jsonc
+"memory": {
+  "enabled": false,
+  "retention_days": 7,
+  "max_context_tokens": 1200,
+  "max_turns_per_sender": 20,
+  "max_conversations": 50,
+  "include_channels": false,
+  "content_bytes_per_turn": 2000,
+  "content_bytes_per_conversation": 16000,
+  "output_reserve_tokens": 300,
+  "framing_overhead_tokens": 60,
+  "store_path": "data/conversation_memory.json",
+  "max_store_bytes": 512000,
+  "gen_guard_seconds": 300,
+  "gen_protect_seconds": 120,
+  "gen_guard_bytes": 16384
+}
+```
+
+Every value is clamped to the range in the table, and a value that is not a number at all
+falls back to the default rather than stopping the bot.
+
+| Key | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | `false` | — | Master switch. `false` keeps the existing one-shot behaviour exactly, and `/forget` is not a command at all. |
+| `retention_days` | `7` | 1–365 | A **conversation idle** expiry on a UTC rolling window: if the newest stored turn is older than this, the conversation is dropped. Checked before a conversation is replayed, at startup, during idle sweeps, and on load. It is not a window over the age of individual messages. |
+| `max_context_tokens` | `1200` | 100–32000 | Estimated budget for the **outgoing request**: system prompt + retained turns + the message being sent + `output_reserve_tokens` + `framing_overhead_tokens`. Oldest exchanges are dropped first. This is not a cap on the size of the store, and the estimate is characters ÷ 4, so a tokenizer-heavy model can still use more than estimated. |
+| `max_turns_per_sender` | `20` | 2–200 | Hard cap on exchanges kept per conversation, so many short turns cannot accumulate either. |
+| `max_conversations` | `50` | 1–10000 | How many scopes (sender + scope + network combinations) are tracked at all; the least recently used are evicted, using an exact counter rather than second-resolution timestamps. This is what bounds the store on a public install. |
+| `include_channels` | `false` | — | Also remember channel conversations, keyed per network and channel index. Direct messages are remembered regardless. Channel senders whose id is derived from a display name are still not accepted (see **Scope**). |
+| `content_bytes_per_turn` | `2000` | 20–20000 | UTF-8 byte cap per stored message. Longer text is truncated on a character boundary. |
+| `content_bytes_per_conversation` | `16000` | 500–200000 | UTF-8 byte cap per conversation. Trimming removes whole exchanges, oldest first, and drops the newest exchange outright if that exchange alone exceeds the cap. |
+| `output_reserve_tokens` | `300` | 0–4000 | Tokens held back from `max_context_tokens` for the answer. It only reserves room in the estimate; the `max_tokens` the request asks for is set separately by the provider settings. |
+| `framing_overhead_tokens` | `60` | 0–2000 | Flat allowance for message-role framing in the same estimate. It does not grow with the number of replayed messages. |
+| `store_path` | `data/conversation_memory.json` | — | Where the store is written, relative to the working directory. Must be inside a directory that survives a container rebuild. |
+| `max_store_bytes` | `512000` | 1024–8000000 | Refuses to load a store file larger than this, and trims then refuses to write a snapshot larger than this, so the process can never write a file its next start would reject. |
+| `gen_guard_seconds` | `300` | 5–3600 | How long a `/forget` keeps its marker at all. After this the marker is dropped as useless, because nothing can still be in flight from that conversation. It is not the guarantee window; see `gen_protect_seconds`. |
+| `gen_protect_seconds` | `120` | 1–3600 | How long that marker is **load-bearing**: inside this window the memory cap will not evict it, so a reply that arrives late after `/forget` is still refused. Set it above your provider timeout (the bot warns at startup if a configured timeout is longer). If it is not below `gen_guard_seconds` it is clamped down to one second less, and the clamp is reported at startup rather than applied silently. |
+| `gen_guard_bytes` | `16384` | 256–16777216 | Byte budget for those markers, roughly 170 of them at default id length. This is what bounds what a stream of `/forget` from senders who never had a conversation can occupy in memory. Markers are counted as an estimate (a flat 64 bytes plus 2 per character of the conversation key), so the resident footprint runs about 1.3 times the budget; a table sitting at twice the budget is nearer 45 KB than 32 KB. |
+
+**Scope.** A conversation is keyed by network, principal and scope, never by sender alone,
+and the accepted shapes are narrow:
+
+- Meshtastic: `!` plus exactly eight hex digits (the node-db user id). Any other string is a
+  display name and gets no memory, including the library's `Unknown` value.
+- MeshCore: `!mc-` plus exactly eight hex characters, which is the pubkey-prefix form the
+  radio builds for a contact, and **only in a direct message**. A channel sender on MeshCore
+  is usually parsed out of the message text (`Name: message`) and has no key, so it is
+  **never** remembered, even with `include_channels: true`. A channel name that happens to
+  look like eight hex characters is refused as well: on a shared-key channel the radio cannot
+  tell you who sent it, and an id it read out of the message body is not an identity.
+- Telegram usernames, the MCP `MCP` pseudo-sender, WebUI sends, and anything with no sender
+  are not principals, so those calls stay one-shot.
+- There is no way for a caller to name a conversation scope directly. `get_ai_response()`
+  keeps its existing signature and stays stateless unless it is handling an inbound radio
+  message on the current thread.
+
+Two honest limits. MeshCore's radio truncates a contact's pubkey to eight hex characters for
+its node id, so two contacts whose keys share that prefix would share one conversation: the
+store cannot separate what the radio has already merged, and the behaviour is pinned by a test
+and disclosed here rather than quietly trusted. And a scope is not partitioned by backend: if a
+channel agent pins a different provider from the global one, the same conversation scope can be
+replayed to either provider.
+
+**Bounded by design.** Conversations are capped by `max_conversations`, each conversation by
+turns and bytes, the whole file by `max_store_bytes`, and the per-request context by
+`max_context_tokens`. `/forget` also leaves a short-lived marker so a provider answer that was
+already on its way is still refused after the delete. Those markers are bounded, because on an
+open install radio sender ids are spoofable and a stream of `/forget` from strangers must not
+become an unbounded table in the process: each one is dropped after `gen_guard_seconds`, and the
+whole table works to a byte budget of `gen_guard_bytes`. Inside `gen_protect_seconds` a marker is
+the one currently refusing a reply, so the cap evicts it last, behind everything already expired
+or out of protection, and only a table that has reached twice `gen_guard_bytes` starts releasing
+protected markers, oldest first. A marker for a conversation that still exists is never swept at
+all, and a marker for a conversation whose provider call is open right now is never released at any
+price. That last exemption is counted rather than aged, and the count cannot be inflated by anyone
+but the bot itself, because `/forget` does not open a provider call. It matters because the
+conversation with a call open is the *oldest* marker in the table, which is the first one an
+age-ordered cap would take when a flood arrives after the `/forget` rather than before it.
+
+A private direct message is never replayed into a channel reply, even with
+`include_channels: true`: the scopes are separate keys. Anything that calls the AI without
+message context (an extension, the MCP `mesh_ai_query` tool) gets no memory; a named endpoint
+pinned by a channel agent is **not** in that group, because the channel agent is answering an
+inbound message, so with `include_channels: true` its channel conversation is replayed and
+stored like any other channel conversation, and with it off nothing is.
+
+**Providers covered.** Only routes whose request is assembled by the shared OpenAI-compatible
+builder: the `ai_provider` values `openai_compatible`, `openrouter`, `groq`, `deepseek`,
+`mistral` and `grok`, **and every named endpoint**, because `send_to_named_endpoint()` drives
+all of them through that same builder regardless of the endpoint's `type` (the type only picks a
+default URL). Selecting `ai_provider: "openai"` does **not** get memory: that route uses its own
+sender and payload, including its reasoning-model controls, and this change leaves it alone. The
+built-in `lmstudio`, `ollama`, `claude` and `gemini` senders are also one-shot. `home_assistant` is
+excluded on purpose, because that integration already keeps per-sender continuity through
+Home Assistant's own `conversation_id` (GitHub [#61](https://github.com/mr-tbot/mesh-api/issues/61),
+[#67](https://github.com/mr-tbot/mesh-api/pull/67)) and storing it twice risks mixing
+people's context. If `memory.enabled` is on and your provider is not covered, startup and the
+log say so once rather than doing nothing quietly.
+
+**Token counting.** Retention uses a conservative character estimate, because a request must
+be budgeted before it is sent. When the provider returns `usage`, it is recorded per
+conversation as telemetry and used to keep an eye on what the feature is actually costing.
+That reported total is **not** the retention budget: on a history-bearing request it includes
+the context being replayed and any hidden reasoning, so it overstates the cost of the
+exchange being stored.
+
+**Docker.** The documented `docker-compose.yml` bind-mounts individual files, not `/app`, so
+a store written anywhere else in the image is lost when the container is rebuilt or upgraded.
+The compose file ships `./mesh-api/data:/app/data`; create that directory on the host first.
+It is mounted whether or not memory is enabled, so an enabled install cannot silently lose
+its store: with memory off the directory simply stays empty. If you prefer not to mount it,
+comment the line out and remember to add it back before turning `enabled` on.
+Startup prints a warning when the store directory is missing or unwritable, and another when
+the store sits on the container filesystem. Native installs just need a writable directory;
+memory keeps working in-process either way, it simply does not survive the restart.
+
+**Privacy.** Retained text is replayed into every later request, which means it is sent
+again to whichever model you configured, including a hosted provider. On a community install
+that is worth saying out loud in your channel rules. Turn and byte caps keep the store
+bounded, and retained conversations are kept out of `messages_archive.json`, the diagnostic
+log dump and the backup archive. Mesh users can clear their own history with `/forget`, which is accepted **in a direct
+message only** — on a shared channel the sender id is not an authenticated identity, and a
+channel reply would confirm to everyone watching whether someone's history existed. The
+acknowledgement deliberately reports no counts. It is honest about the limits: radio logs,
+the message archive, Home Assistant's own conversation state and anything your model provider
+kept are separate and are not erased. The store file itself is not part of the normal backup
+archive, but the same messages are already in the logged archive, which **is** backed up.
+Turning `enabled` off stops memory from being used; it does not delete the file, and it makes
+`/forget` not a command, so a custom `/forget` of your own keeps working.
+
+No WebUI fields yet: edit the block under **⚙️ Config** as JSON.
 
 - **Testing:**
   - You can test SMS sending with your suffixed `/sms-XY` command or trigger an emergency alert to confirm that Twilio and email integrations are functioning.
